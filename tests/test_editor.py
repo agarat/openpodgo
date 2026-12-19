@@ -898,3 +898,15 @@ def test_from_pgp_roundtrip_preset2(preset_two):
     _assert_controllers_equivalent(ta, tb)
     _assert_snapshots_equivalent(ta, tb)
     _assert_global_equivalent(ta, tb)
+
+
+def test_to_pgp_drops_unnamed_non_snapshottable_tail():
+    ed = _editor()
+    slot = _slot_of(ed.preset, 60)
+    ed.swap_model(slot, "HD2_ImpulseResponse1024Mono")
+    node = ed.params_node(slot)
+    node[l6helix.PARAMS_VALUES].append(5)  # 6th value as the fw 2.50 pedal reports it
+    node[l6helix.PARAMS_TOTAL] = 6
+    ir = next(b for b in ed.to_pgp(name="IR")["data"]["tone"]["dsp0"].values()
+              if isinstance(b, dict) and b.get("@model") == "HD2_ImpulseResponse1024Mono")
+    assert {k for k in ir if not k.startswith("@")} == {"Index", "LowCut", "HighCut", "Mix", "Level"}

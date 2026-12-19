@@ -245,3 +245,8 @@ def test_blob_cruza_con_pgp(bin_name, pgp_name):
         for extra in ("@trails", "@mic"):
             if extra in named:
                 assert named[extra] == jb[extra], f"{md.name}.{extra}"
+
+
+def test_hx_cabs_carry_no_irdata():
+    hx = [n for n in catalog.model_names() if n.startswith("HD2_CabMicIr_")]
+    assert hx and all("IrData" not in catalog.model_info(n).param_order for n in hx)
