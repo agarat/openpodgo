@@ -1,6 +1,6 @@
 # Feature: Keyboard Shortcuts (P-05)
 
-**Current status:** 🟡 Some shortcuts (Ctrl+S, etc.). Most are missing.
+**Current status:** 🟡 Undo, Redo, `Ctrl+B` (assignments) and `Ctrl+Q`. Most are missing.
 
 Reference: _POD Go Edit Pilot's Guide v2.50_, "Keyboard Shortcuts" pp. 56–64.
 

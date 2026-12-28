@@ -117,7 +117,7 @@ echoes). Discovered objects and response `{102, 103: status,
   snapshots, footswitch/controller and metadata (product, firmware).
   The dump follows the active preset (changes with PC) and reflects the
   live edit buffer (moving a knob changes the corresponding float).
-  Validated on firmware v2.00 and v2.01 (format unchanged).
+  Validated on firmware v2.00, v2.01 and v2.50 (format unchanged).
 - **Object 23** = `{107: setlist, 108: slot, 109: name}` of the active
   preset (inline).
 
@@ -127,3 +127,11 @@ against `.pgp`), `preset.read_active_preset()` / `read_active_state()`.
 Pending decode: body keys 2 and 6, footswitch (3) and controller (4)
 assignments already roughly mapped, and `@bypassvolume` of the amp
 (key 12 of the block?).
+
+## Commands and events
+
+Per topic: writing in [spec 03](specs/03-write-to-device.md) and
+[spec 11](specs/11-param-write-pipeline.md), block focus in
+[spec 12](specs/12-block-focus.md), cursor and timing in
+[spec 15](specs/15-write-latency.md); stored presets, preset change, bypass,
+snapshots and events in [spec 16](specs/16-audit-fixes.md).

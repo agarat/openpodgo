@@ -20,9 +20,9 @@ PodGo Lab code (December 2026).
 | C-03 | PodGo API (connect, list_setlists, list_presets) | ✅ | `device.py` |
 | C-04 | MIDI (PC, CC32, snapshots, FS, tap) | ✅ | `midi.py` over ALSA (`amidi`, Linux) or CoreMIDI (macOS). For scripts: the app itself only uses USB. |
 | C-05 | 571-model catalog from official resources | ✅ 🔬 | `catalog.py` + `data/models.json`. Validate against pedal. |
-| C-06 | Write to pedal (set_param, set_model, save, change_preset) | ✅ 🔬 | `device.py` + `session.py` (WriteSession). Pending visual verification. |
-| C-07 | Bidirectional live sync (EventSession + NotificationReader) | ✅ 🔬 | `notifications.py` + dispatcher in `main_window.py`. 23 tests. |
-| C-08 | Block reorder (write_chain_blob) | ✅ 🔬 | `device.write_chain_blob()`. Pending live caret verification. |
+| C-06 | Write to pedal (set_param, set_model, save, change_preset) | ✅ | `device.py` + `session.py` (WriteSession). |
+| C-07 | Bidirectional live sync (EventSession + NotificationReader) | ✅ | `notifications.py` + dispatcher in `main_window.py`. |
+| C-08 | Block reorder (write_chain_blob) | ✅ | `device.write_chain_blob()`. |
 | C-09 | "Edited preset" indicator on startup (spec 06) | ❌ | Removed in spec 16. Would be a comparison of op 4 (stored) with object 22 (active). |
 | C-10 | Undo/Redo in in-memory editor | ✅ | `editor.EditorState.undo_stack` |
 
@@ -101,7 +101,7 @@ PodGo Lab code (December 2026).
 | P-02 | **Account/Marketplace Window** | ❌ | |
 | P-03 | **Firmware Updater** | ❌ | |
 | P-04 | **Multi-device** (multiple connected POD Go units) | ❌ | |
-| P-05 | **Complete keyboard shortcuts** | 🟡 | Some shortcuts (Ctrl+S, etc.). Most are missing. |
+| P-05 | **Complete keyboard shortcuts** | 🟡 | Undo, Redo, `Ctrl+B` and `Ctrl+Q`. Most are missing. |
 | P-06 | **Drag & drop with filesystem** | ❌ | Drag .pgp from the file manager. |
 
 ---
@@ -110,7 +110,7 @@ PodGo Lab code (December 2026).
 
 | Status | Count |
 |--------|-------|
-| ✅ Implemented | ~25 items |
-| 🟡 Partial / gated | ~6 items |
-| ❌ Not implemented | ~16 items |
-| 🔬 Requires live validation | ~6 items |
+| ✅ Implemented | 28 |
+| 🟡 Partial / gated | 3 |
+| ❌ Not implemented | 15 |
+| 🔬 Requires live validation (also counted above) | 7 |

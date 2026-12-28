@@ -1,7 +1,8 @@
 # Feature: Bypass/Control Assignment Window (S-08, I-04, I-05)
 
-**Current status:** ❌ Not implemented (S-08: full window; I-04: Controller
-Assignments; I-05: Bypass Assign)
+**Current status:** 🟡 The panel exists (S-08), with full bypass assignment
+(I-05). For parameter controllers (I-04) it shows, edits Min/Max and clears;
+creating new ones is missing. See [spec 09](../specs/09-bypass-control-assign.md).
 
 Reference: _POD Go Edit Pilot's Guide v2.50_,
 "Bypass & Controller Assignment" pp. 27–34,
