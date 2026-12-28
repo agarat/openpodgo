@@ -26,6 +26,7 @@ commit_parsers = [
   { message = "^ci", group = "CI" },
   { message = "^docs", group = "Documentation" },
   { message = "^test", group = "Tests" },
+  { message = "^feat", group = "Features" },
   { message = "^fix", group = "Fixes" },
   { message = ".*", group = "Other" },
 ]

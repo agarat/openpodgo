@@ -38,6 +38,8 @@ jobs:
         run: |
           pip install git-cliff
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            # 'latest' sits on this same commit and hides the version tag from git-cliff.
+            git tag -d latest || true
             git-cliff --current -o NOTES.md
           else
             git-cliff --unreleased -o NOTES.md
