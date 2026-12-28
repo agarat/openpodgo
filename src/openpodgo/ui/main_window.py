@@ -496,8 +496,10 @@ class MainWindow(QMainWindow):
             ed = self.editor_view.editor
             if ed is None:
                 return None
-            ok = device.save_preset(setlist, slot, name)
-            if not ok:
+            # save_preset stores the pedal's edit buffer: load the preset there first.
+            if not device.write_chain_blob(ed.to_blob()):
+                return None
+            if not device.save_preset(setlist, slot, name):
                 return None
             if self.midi is not None:
                 self.midi.recall(setlist, slot)
