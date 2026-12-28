@@ -98,7 +98,7 @@ def test_crear_controller_informa_re_bloqueado(app):
     p.param_menu.setCurrentIndex(1)  # Drive (sin controller)
     assert p._minmax.isHidden()
     p._select("EXP 1")  # create → RE-blocked
-    assert "RE" in p.status.text() or "spec 09" in p.status.text()
+    assert "not supported yet" in p.status.text()
     assert ed.controller_assignment(2, 0) is None  # nothing was written
 
 

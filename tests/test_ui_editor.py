@@ -380,3 +380,37 @@ def test_import_pgp_unknown_model_warning(app, tmp_path, monkeypatch):
     ed = win.editor_view.editor
     assert ed is not None
     assert ed.preset.chain[0] is None, "Unknown model should become empty slot"
+
+
+def test_import_sends_the_file_before_saving(app, monkeypatch, preset_a):
+    """save_preset stores the pedal's edit buffer, so the blob must go first."""
+    import json
+    from openpodgo.ui.main_window import MainWindow
+
+    calls = []
+
+    class Pedal:
+        blob_ok = True
+
+        def write_chain_blob(self, blob):
+            calls.append(("blob", l6helix.parse_blob(blob).chain[0].model_id))
+            return self.blob_ok
+
+        def save_preset(self, setlist, slot, name):
+            calls.append(("save", slot))
+            return False
+
+    pgp = json.loads(preset_a.read_text())
+    win = MainWindow(autoconnect=False)
+    win.device = Pedal()
+    monkeypatch.setattr(win.editor_view, "_import_dialog", lambda: pgp)
+    monkeypatch.setattr(win, "_run", lambda job, on_done, *a: on_done(job()))
+
+    win._import_preset_to(127)
+    first = win.editor_view.editor.preset.chain[0].model_id
+    assert calls == [("blob", first), ("save", 127)]
+
+    calls.clear()
+    Pedal.blob_ok = False  # nothing may be saved if the preset did not arrive
+    win._import_preset_to(127)
+    assert calls == [("blob", first)]

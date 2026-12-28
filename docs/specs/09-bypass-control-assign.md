@@ -1,5 +1,12 @@
 # Spec 09 — Bypass / Controller Assignment (S-08, I-04, I-05)
 
+> **Correction (Dec 2026, fw 2.50 captures).** The target of a controller DOES
+> travel in `body[4]`: `{0: value index, 1: {0: number, 2: min, 3: max, 4: kind,
+> 5: block (1-based), 6: {28: 0, 29: param, 41: extra}}}`. `kind` is 0 for a
+> parameter and 2 for a bypass toggled by an expression pedal. The value index
+> points into the per-snapshot values. Numbers: 1-2 = EXP 1-2, 3-10 = FS1-FS8,
+> 11 = Snapshots. Statements below that say otherwise are outdated.
+
 POD Go Edit's **Bypass & Controller Assignment** window (manual v2.50,
 pp. 27–34) brought to PodGo Lab: view, create, edit, rename and delete
 footswitch / EXP pedal / snapshot assignments to blocks and their parameters.

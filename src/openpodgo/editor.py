@@ -95,23 +95,42 @@ FS_COLOR_NAMES = (
     "Green", "Turquoise", "Blue", "Violet", "Pink", "Off",
 )
 
-# Controller keys. NOTE: this corrects the lab note (spec 02): the body[4]
-# list is NOT indexed by block slot. Key 0 of the inner def is the @controller
-# NUMBER (1=EXP wah, 2=EXP volume; validated against both .pgp); the target
-# block is implicit by role (wah->1, volume->2) and the per-snapshot values
-# align by number-1, not by list position. The inner key 5 is NOT the
-# @controller (it differs between fixtures with the same @controller; meaning
-# to be determined during harvesting).
+#: Target kind (key 0): the switch toggles a bypass (1) or drives a parameter (2).
+FST_KIND = 0
+FST_KIND_BYPASS = 1
+FST_KIND_PARAM = 2
+FST_PARAM_REF = 9
+
+# Controller entries (body[4], grouped by controller number): {0: index of its
+# values in every snapshot, 1: definition}. The definition carries its target:
+# block (1-based) and parameter reference. Validated against POD Go Edit.
+CTL_INDEX = 0
 CTL_DEF = 1
 CTLD_NUM = 0
 CTLD_MIN = 2
 CTLD_MAX = 3
-CTLD_PARAM = 4
+CTLD_KIND = 4
+CTLD_BLOCK = 5
+CTLD_REF = 6
+CTL_KIND_PARAM = 0
+CTL_KIND_BYPASS = 2    # an expression pedal toggles the block
+CTLB_POSITION = 9
+CTLB_WAIT = 10
+CTLB_OVERTHRESH = 11
+
+# Parameter reference: {28: 0, 29: index, 41: extra}. Extra parameters (the
+# non-snapshottable ones, such as @trails) are numbered from 0 again.
+REF_PARAM = 29
+REF_EXTRA = 41
 
 # Snapshot keys (body[10][10][i]).
-SNAP_CTL_VALUES = 2  # [ [fs_enabled, controller number - 1, value] ]
+SNAP_CTL_VALUES = 2  # [ [fs_enabled, controller index (CTL_INDEX), value] ]
 SNAP_LEDCOLOR = 12
 SNAPS_PEDALSTATE = 8
+
+# Position of the editing cursor on the pedal: raw chain index (input = 0).
+BODY_CURSOR = 6
+CURSOR_BLOCK = 98
 
 
 class UnknownModelError(ValueError):
@@ -129,30 +148,27 @@ FS_GROUP_EXP_TOE = 8
 #: groups 0-7 = FS1-FS8, group 8 = expression pedal toe switch.
 BYPASS_TARGETS = [f"FS{i}" for i in range(1, 9)] + ["EXP Toe"]
 
-#: Controller number → source. Only EXP1/EXP2 are observed in fixtures
-#: (controllers are bound to the block by role, see the CTL_DEF note above and
-#: docs/specs/09-bypass-control-assign.md); the rest of the controller number
-#: scheme remains to be harvested against the pedal.
-CTRL_SOURCE_LABELS = {1: "EXP 1", 2: "EXP 2"}
+#: Controller number → source.
+CTRL_FS1 = 3
+CTRL_SOURCE_LABELS = {
+    1: "EXP 1", 2: "EXP 2",
+    **{CTRL_FS1 + i: f"FS{i + 1}" for i in range(8)},
+    11: "Snapshots",
+}
+#: `@fs_index` of a bypass toggled by EXP n in the .pgp is 13 + n (seen: EXP 2 = 15).
+PGP_EXP_BYPASS_BASE = 13
 CTRL_SOURCE_NUMS = {v: k for k, v in CTRL_SOURCE_LABELS.items()}
 
 #: Default LED color when creating a new bypass assignment ("auto").
 DEFAULT_LED_COLOR = 0
 
-#: Controller number - 1 that marks an EMPTY controller slot in the per-snapshot
-#: values (body[10][10][i][2]); the real value is the number minus 1.
+#: Index that marks an EMPTY controller slot in the per-snapshot values
+#: (body[10][10][i][2]).
 SNAP_CTL_NONE = 64
 
 
 class ControllerAssignUnsupported(NotImplementedError):
-    """Creating this controller requires RE against the pedal.
-
-    The target block of a controller does NOT travel in body[4] (only the
-    controller number, bound by role: 1=EXP1 on the wah, 2=EXP2 on the
-    volume). Creating a controller on an arbitrary parameter requires knowing
-    the controller number scheme for FS/EXP and the target binding, which is
-    not in the fixtures. See docs/specs/09-bypass-control-assign.md.
-    """
+    """Creating controllers from the app is not implemented yet."""
 
 
 class PresetEditor:
@@ -256,9 +272,9 @@ class PresetEditor:
 
         Reorders DSP_CHAIN entries (input/output remain fixed) and
         **remaps by position** the references the pedal stores by slot:
-        footswitch assignments (`FST_BLOCK`, 1-based) and per-snapshot
-        bypass states (`SNAP_ENABLES`, indexed by chain position).
-        Controllers bind by role/model, so they follow the block alone.
+        footswitch and controller assignments (`FST_BLOCK`/`CTLD_BLOCK`,
+        1-based) and per-snapshot bypass states (`SNAP_ENABLES`, indexed by
+        chain position).
 
         This is the structural edit the pedal receives as a complete blob
         (op 21, see `device.write_chain_blob`).
@@ -286,7 +302,7 @@ class PresetEditor:
         self._remap_slots_after_move(from_slot, to_slot, n)
 
     def _remap_slots_after_move(self, from_slot: int, to_slot: int, n: int) -> None:
-        """Apply the old->new slot permutation to footswitch and snapshots."""
+        """Apply the old->new slot permutation to every reference by slot."""
         order = list(range(n))
         order.insert(to_slot, order.pop(from_slot))
         old_to_new = {old: new for new, old in enumerate(order)}
@@ -298,6 +314,11 @@ class PresetEditor:
                 old = target[FST_BLOCK] - 1
                 if old in old_to_new:
                     target[FST_BLOCK] = old_to_new[old] + 1
+
+        for ctl in self._controller_entries():
+            old = ctl[CTL_DEF][CTLD_BLOCK] - 1
+            if old in old_to_new:
+                ctl[CTL_DEF][CTLD_BLOCK] = old_to_new[old] + 1
 
         snaps = self.body.get(l6helix.BODY_SNAPSHOTS) or {}
         for snap in snaps.get(l6helix.SNAPS_LIST) or []:
@@ -458,13 +479,13 @@ class PresetEditor:
     def clear_slot(self, slot: int) -> None:
         """Empty the slot and clear any controller/footswitch referencing it."""
         self._checkpoint()
-        pedal_targets = self._controller_targets()
         entry = self._chain_entries()[slot]
         entry[l6helix.ENTRY_CLASS] = l6helix.CLASS_EMPTY
         entry[l6helix.ENTRY_PAYLOAD] = None
-        nums = [n for n, s in pedal_targets.items() if s == slot]
-        if nums:
-            self._remove_controllers(nums)
+        self._remove_controllers(
+            [c for c in self._controller_entries()
+             if c[CTL_DEF][CTLD_BLOCK] == slot + 1]
+        )
         fs = self.body.get(l6helix.BODY_FOOTSWITCH) or {}
         groups = fs.get(FS_GROUPS)
         if isinstance(groups, list):
@@ -487,16 +508,28 @@ class PresetEditor:
         for gi, group in enumerate(fs.get(FS_GROUPS) or []):
             label = "EXP Toe" if gi == FS_GROUP_EXP_TOE else f"FS{gi + 1}"
             for entry in group or []:
-                out[entry[FS_TARGET][FST_BLOCK] - 1] = label
+                if _is_bypass_entry(entry):
+                    out[entry[FS_TARGET][FST_BLOCK] - 1] = label
         return out
 
-    def _remove_controllers(self, nums: list[int]) -> None:
-        """Remove from body[4] the controllers with those @controller numbers."""
-        for entries in self.body.get(l6helix.BODY_CONTROLLER) or []:
-            if entries:
-                entries[:] = [
-                    c for c in entries if c[CTL_DEF][CTLD_NUM] not in nums
-                ]
+    def _controller_entries(self) -> list[dict]:
+        """Every body[4] entry, whatever its source or target."""
+        return [
+            c for group in self.body.get(l6helix.BODY_CONTROLLER) or []
+            for c in group or []
+        ]
+
+    def _remove_controllers(self, doomed: list[dict]) -> None:
+        """Remove those body[4] entries and their per-snapshot values."""
+        indexes = {c[CTL_INDEX] for c in doomed}
+        for group in self.body.get(l6helix.BODY_CONTROLLER) or []:
+            if group:
+                group[:] = [c for c in group if c[CTL_INDEX] not in indexes]
+        snaps = self.body.get(l6helix.BODY_SNAPSHOTS) or {}
+        for snap in snaps.get(l6helix.SNAPS_LIST) or []:
+            for entry in snap.get(SNAP_CTL_VALUES) or []:
+                if entry[1] in indexes:
+                    entry[:] = [False, SNAP_CTL_NONE, None]
 
     # --- bypass / controller assignments (spec 09) ---
 
@@ -508,7 +541,7 @@ class PresetEditor:
         """body[3] bypass entry referencing the block, or None."""
         for group in self._fs_groups():
             for entry in group or []:
-                if entry[FS_TARGET][FST_BLOCK] == slot + 1:
+                if _is_bypass_entry(entry, slot):
                     return entry
         return None
 
@@ -516,7 +549,7 @@ class PresetEditor:
         """Label of the switch toggling the block bypass ("FS3"), or None."""
         for gi, group in enumerate(self._fs_groups()):
             for entry in group or []:
-                if entry[FS_TARGET][FST_BLOCK] == slot + 1:
+                if _is_bypass_entry(entry, slot):
                     return BYPASS_TARGETS[gi]
         return None
 
@@ -525,7 +558,9 @@ class PresetEditor:
         gi = BYPASS_TARGETS.index(target)
         groups = self._fs_groups()
         group = groups[gi] if gi < len(groups) else None
-        return [e[FS_TARGET][FST_BLOCK] - 1 for e in (group or [])]
+        return [
+            e[FS_TARGET][FST_BLOCK] - 1 for e in (group or []) if _is_bypass_entry(e)
+        ]
 
     def footswitch_label(self, slot: int) -> str | None:
         """Customizable label of the FS assigned to the block (or None)."""
@@ -601,8 +636,9 @@ class PresetEditor:
 
     def controller_assignment(self, slot: int, param_idx: int) -> dict | None:
         """`{source, num, min, max}` of the parameter's controller, or None."""
-        for s, pidx, ctl_def in self._controllers_in_order():
+        for s, pidx, ctl in self._controllers_in_order():
             if s == slot and pidx == param_idx:
+                ctl_def = ctl[CTL_DEF]
                 num = ctl_def[CTLD_NUM]
                 return {
                     "source": CTRL_SOURCE_LABELS.get(num, f"#{num}"),
@@ -644,7 +680,7 @@ class PresetEditor:
                 continue
             kept = []
             for e in group:
-                if e[FS_TARGET][FST_BLOCK] == slot + 1:
+                if _is_bypass_entry(e, slot):
                     found = e
                 else:
                     kept.append(e)
@@ -657,7 +693,7 @@ class PresetEditor:
         return {
             FS_ORDER: 0,
             FS_TARGET: {
-                0: 1,
+                FST_KIND: FST_KIND_BYPASS,
                 FST_LABEL: self._model_display(slot) + "\x00",
                 FST_LEDCOLOR: DEFAULT_LED_COLOR,
                 FST_ENABLED: bool(blk.enabled) if blk else False,
@@ -727,9 +763,10 @@ class PresetEditor:
         self, slot: int, param_idx: int, lo: float, hi: float
     ) -> None:
         """Adjusts Min/Max of an EXISTING controller (known keys)."""
-        for s, pidx, ctl_def in self._controllers_in_order():
+        for s, pidx, ctl in self._controllers_in_order():
             if s == slot and pidx == param_idx:
                 self._checkpoint(tag=("ctl", slot, param_idx))
+                ctl_def = ctl[CTL_DEF]
                 ctl_def[CTLD_MIN] = float(lo)
                 ctl_def[CTLD_MAX] = float(hi)
                 return
@@ -737,38 +774,31 @@ class PresetEditor:
 
     def clear_controller_assign(self, slot: int, param_idx: int) -> None:
         """Removes the parameter's controller (None button) and cleans up snapshots."""
-        num = None
-        for s, pidx, ctl_def in self._controllers_in_order():
-            if s == slot and pidx == param_idx:
-                num = ctl_def[CTLD_NUM]
-                break
-        if num is None:
-            raise ValueError(f"slot {slot} param {param_idx} no tiene controller")
+        doomed = [
+            ctl for s, pidx, ctl in self._controllers_in_order()
+            if s == slot and pidx == param_idx
+        ]
+        if not doomed:
+            raise ValueError(f"slot {slot} param {param_idx} has no controller")
         self._checkpoint()
-        self._remove_controllers([num])
-        self._reset_snapshot_controller(num)
-
-    def _reset_snapshot_controller(self, num: int) -> None:
-        """Resets to 'empty' the per-snapshot values of controller number `num`."""
-        snaps = self.body.get(l6helix.BODY_SNAPSHOTS) or {}
-        for snap in snaps.get(l6helix.SNAPS_LIST) or []:
-            for entry in snap.get(SNAP_CTL_VALUES) or []:
-                if entry[1] == num - 1:
-                    entry[0], entry[1], entry[2] = False, SNAP_CTL_NONE, None
+        self._remove_controllers(doomed)
+        # A footswitch source also has its label/LED entry in body[3].
+        ref = doomed[0][CTL_DEF][CTLD_REF]
+        for gi, group in enumerate(self._fs_groups()):
+            if group:
+                self._fs_groups()[gi] = [
+                    e for e in group
+                    if e[FS_TARGET][FST_BLOCK] != slot + 1
+                    or e[FS_TARGET].get(FST_PARAM_REF) != ref
+                ] or None
 
     def set_controller_assign(
         self, slot: int, param_idx: int, source: str, lo: float = 0.0, hi: float = 1.0
     ) -> None:
-        """Creates a new controller. RE-blocked for arbitrary params.
-
-        Only the target could be reconstructed for EXP1→wah / EXP2→volume
-        (which already exist by default); any other case raises
-        `ControllerAssignUnsupported` because the target block binding is
-        not reverse-engineered. See docs/specs/09-bypass-control-assign.md.
-        """
+        """Creates a new controller: not implemented yet."""
         raise ControllerAssignUnsupported(
-            f"creating a controller ({source}) on slot {slot} param {param_idx} "
-            "requires RE/harvesting against the pedal (see spec 09)"
+            f"creating a controller ({source}) from the app is not supported yet; "
+            "do it on the pedal"
         )
 
     def to_blob(self) -> bytes:
@@ -929,38 +959,41 @@ class PresetEditor:
         md = catalog.lookup(model_id)
         return md.params if md else ()
 
-    def _controller_targets(self) -> dict[int, int]:
-        """@controller number → target block slot (role-based binding)."""
-        targets: dict[int, int] = {}
-        for slot, blk in enumerate(self.preset.chain):
-            if blk is None:
-                continue
-            md = catalog.lookup(blk.model_id)
-            if md is None:
-                continue
-            if md.name.startswith("HD2_Wah"):
-                targets.setdefault(1, slot)
-            elif md.name.startswith("HD2_Vol"):
-                targets.setdefault(2, slot)
-        return targets
-
     def _controllers_in_order(self):
-        """(slot, param_idx, def) for each controller that can be bound."""
-        targets = self._controller_targets()
-        for entries in self.body.get(l6helix.BODY_CONTROLLER) or []:
-            for ctl in entries or []:
-                ctl_def = ctl[CTL_DEF]
-                slot = targets.get(ctl_def[CTLD_NUM])
-                if slot is not None:
-                    yield slot, ctl_def[CTLD_PARAM], ctl_def
+        """(slot, param_idx, entry) for each controller bound to a parameter."""
+        chain = self.preset.chain
+        for ctl in self._controller_entries():
+            ctl_def = ctl[CTL_DEF]
+            slot = ctl_def[CTLD_BLOCK] - 1
+            if ctl_def[CTLD_KIND] != CTL_KIND_PARAM or not 0 <= slot < len(chain):
+                continue
+            if chain[slot] is None:
+                continue
+            yield slot, self._param_idx(slot, ctl_def[CTLD_REF]), ctl
+
+    def _param_idx(self, slot: int, ref: dict) -> int:
+        """Index in the block's values of a parameter reference."""
+        first_extra = self.params_node(slot)[l6helix.PARAMS_SNAPSHOTTABLE]
+        return ref[REF_PARAM] + (first_extra if ref[REF_EXTRA] else 0)
 
     def _pgp_controllers(self) -> dict:
+        fs_entries = {}
+        for group in self._fs_groups():
+            for order, entry in enumerate(group or []):
+                target = entry[FS_TARGET]
+                if target[FST_KIND] == FST_KIND_PARAM:
+                    ref = target[FST_PARAM_REF]
+                    key = (target[FST_BLOCK], ref[REF_PARAM], ref[REF_EXTRA])
+                    fs_entries[key] = _pgp_fs_attrs(entry, order)
         out: dict = {}
-        for slot, param_idx, ctl_def in self._controllers_in_order():
+        for slot, param_idx, ctl in self._controllers_in_order():
+            ctl_def = ctl[CTL_DEF]
+            ref = ctl_def[CTLD_REF]
             names = self._block_param_names(slot)
             pname = names[param_idx] if param_idx < len(names) else f"P{param_idx}"
             out.setdefault(f"block{slot}", {})[pname] = {
                 "@controller": ctl_def[CTLD_NUM],
+                **fs_entries.get((slot + 1, ref[REF_PARAM], ref[REF_EXTRA]), {}),
                 "@max": ctl_def[CTLD_MAX],
                 "@min": ctl_def[CTLD_MIN],
             }
@@ -970,27 +1003,33 @@ class PresetEditor:
         out: dict = {}
         fs = self.body.get(l6helix.BODY_FOOTSWITCH) or {}
         for gi, group in enumerate(fs.get(FS_GROUPS) or []):
-            for entry in group or []:
-                target = entry[FS_TARGET]
-                item = {
-                    "@fs_enabled": target[FST_ENABLED],
-                    "@fs_index": gi + 1,
-                    "@fs_label": l6helix.text(target[FST_LABEL]),
-                    "@fs_ledcolor": target[FST_LEDCOLOR],
-                    "@fs_momentary": bool(entry.get(FS_MOMENTARY, False)),
+            for order, entry in enumerate(group or []):
+                if _is_bypass_entry(entry):
+                    out[f"block{entry[FS_TARGET][FST_BLOCK] - 1}"] = {
+                        "@fs_index": gi + 1, **_pgp_fs_attrs(entry, order),
+                    }
+        for ctl in self._controller_entries():
+            ctl_def = ctl[CTL_DEF]
+            if ctl_def[CTLD_KIND] == CTL_KIND_BYPASS:
+                out[f"block{ctl_def[CTLD_BLOCK] - 1}"] = {
+                    "@fs_index": PGP_EXP_BYPASS_BASE + ctl_def[CTLD_NUM],
+                    "@overthresh": ctl_def[CTLB_OVERTHRESH],
+                    "@position": ctl_def[CTLB_POSITION],
+                    "@wait": ctl_def[CTLB_WAIT],
                 }
-                if entry.get(FS_ORDER, 0) == 0:
-                    item["@fs_primary"] = True
-                out[f"block{target[FST_BLOCK] - 1}"] = item
         return out
 
     def _pgp_global(self) -> dict:
         glob = self.body.get(l6helix.BODY_GLOBAL) or {}
+        cursor = (self.body.get(BODY_CURSOR) or {}).get(CURSOR_BLOCK, 1)
+        n_blocks = len(self._chain_entries())
+        group = "input" if cursor == 0 else (
+            "output" if cursor > n_blocks else f"block{cursor - 1}"
+        )
         snaps = self.body.get(l6helix.BODY_SNAPSHOTS) or {}
         return {
             "@current_snapshot": snaps.get(l6helix.SNAPS_CURRENT, 0),
-            # The official editor's cursor position does not travel in the blob.
-            "@cursor_group": "block0",
+            "@cursor_group": group,
             "@model": "@global_params",
             "@pedalstate": snaps.get(SNAPS_PEDALSTATE, 0),
             "@tempo": glob.get(l6helix.GLOBAL_TEMPO),
@@ -1002,15 +1041,16 @@ class PresetEditor:
         out: dict = {}
         for i, snap in enumerate(snaps.get(l6helix.SNAPS_LIST) or []):
             enables = snap[l6helix.SNAP_ENABLES]
-            # Per-snapshot controller values, indexed by number-1.
-            by_num = {
+            by_index = {
                 entry[1]: entry
                 for entry in snap[SNAP_CTL_VALUES]
                 if entry[2] is not None
             }
             ctl_out: dict = {}
-            for slot, param_idx, ctl_def in controllers:
-                fs_enabled, _, value = by_num[ctl_def[CTLD_NUM] - 1][:3]
+            for slot, param_idx, ctl in controllers:
+                if ctl[CTL_INDEX] not in by_index:
+                    continue
+                fs_enabled, _, value = by_index[ctl[CTL_INDEX]][:3]
                 names = self._block_param_names(slot)
                 pname = (
                     names[param_idx] if param_idx < len(names) else f"P{param_idx}"
@@ -1041,17 +1081,26 @@ class PresetEditor:
         tone = pgp.get("data", {}).get("tone", {})
         dsp0 = tone.get("dsp0", {})
         warnings: list[str] = []
-        body: dict = {}
-        body[0] = cls._pgp_to_dsp0(dsp0, warnings)
-        body[1] = {}
-        body[2] = {}
-        body[3] = _pgp_to_footswitch(tone.get("footswitch", {}).get("dsp0", {}))
-        body[4] = _pgp_to_controllers(
-            tone.get("controller", {}).get("dsp0", {}), dsp0
-        )
-        body[5] = _pgp_to_global(tone.get("global", {}))
-        body[7] = _pgp_to_meta(pgp.get("data", {}))
-        body[10] = _pgp_to_snapshots(tone)
+        tone_ctl = tone.get("controller", {}).get("dsp0", {})
+        tone_fs = tone.get("footswitch", {}).get("dsp0", {})
+        tone_global = tone.get("global", {})
+        chain = cls._pgp_to_dsp0(dsp0, warnings)
+        controllers, indexes = _pgp_to_controllers(tone_ctl, tone_fs, dsp0)
+        # Same sections and order as the presets the pedal itself stores.
+        body: dict = {
+            l6helix.BODY_META: _pgp_to_meta(pgp.get("data", {})),
+            l6helix.BODY_DSP0: chain,
+            1: None,
+            l6helix.BODY_FOOTSWITCH: _pgp_to_footswitch(tone_fs, tone_ctl, dsp0),
+            l6helix.BODY_CONTROLLER: controllers,
+            2: {0: [0] * 24, 1: [[0] * 7 for _ in range(24)]},
+            l6helix.BODY_GLOBAL: _pgp_to_global(tone_global),
+            BODY_CURSOR: {
+                CURSOR_BLOCK: _cursor_block(tone_global.get("@cursor_group"), dsp0),
+                26: 0,
+            },
+            l6helix.BODY_SNAPSHOTS: _pgp_to_snapshots(tone, indexes),
+        }
         dummy = l6helix.Preset(
             chain=[], input_params=[], output_params=[], tempo=None,
             current_snapshot=0, snapshots=[], product="", firmware="",
@@ -1171,78 +1220,156 @@ def _block_key_to_slot(bk: str) -> int:
     return int(bk.replace("block", ""))
 
 
-def _param_name_to_idx(bk: str, pname: str, dsp0: dict) -> int:
-    block = dsp0.get(bk, {})
-    model = block.get("@model", "")
-    info = catalog.model_info(model)
-    if info is not None and info.param_order is not None:
-        if pname in info.param_order:
-            return info.param_order.index(pname)
-    return 0
+def _is_bypass_entry(entry: dict, slot: int | None = None) -> bool:
+    """Does this footswitch entry toggle a block's bypass (that of `slot`)?"""
+    target = entry[FS_TARGET]
+    return target.get(FST_KIND, FST_KIND_BYPASS) == FST_KIND_BYPASS and (
+        slot is None or target[FST_BLOCK] == slot + 1
+    )
 
 
-def _pgp_to_footswitch(tone_fs: dict) -> dict:
-    groups: list = [None] * 9
-    for bk, entry in tone_fs.items():
-        slot = _block_key_to_slot(bk)
-        gi = entry.get("@fs_index", 1) - 1
-        if gi >= len(groups):
-            continue
-        new_entry = {
-            FS_ORDER: 0 if entry.get("@fs_primary") else 999,
-            FS_TARGET: {
-                0: 1,
-                FST_LABEL: entry.get("@fs_label", "") + "\x00",
-                FST_LEDCOLOR: entry.get("@fs_ledcolor", 0),
-                FST_ENABLED: bool(entry.get("@fs_enabled", True)),
-                FST_BLOCK: slot + 1,
-            },
-            FS_MOMENTARY: bool(entry.get("@fs_momentary", False)),
-            13: False,
-            14: "\x00",
-            FS_COLOR_CUSTOM: False,
-            FS_COLOR_INDEX: 0,
-        }
-        groups[gi] = (groups[gi] or []) + [new_entry]
-    for gi, group in enumerate(groups):
-        if not group:
-            continue
-        group.sort(key=lambda e: e[FS_ORDER])
-        for idx, entry in enumerate(group):
-            entry[FS_ORDER] = idx
-    return {7: 2, FS_GROUPS: groups}
-
-
-def _pgp_to_controllers(tone_ctl: dict, dsp0: dict) -> list:
-    out: list = [None] * 12
-    for bk, params in tone_ctl.items():
-        slot = _block_key_to_slot(bk)
-        for pname, ctl_info in params.items():
-            num = ctl_info["@controller"]
-            param_idx = _param_name_to_idx(bk, pname, dsp0)
-            while len(out) <= num:
-                out.append(None)
-            entry = {
-                0: num - 1,
-                CTL_DEF: {
-                    CTLD_NUM: num,
-                    1: 4,
-                    CTLD_MIN: ctl_info.get("@min", 0.0),
-                    CTLD_MAX: ctl_info.get("@max", 1.0),
-                    CTLD_PARAM: param_idx,
-                    5: slot + 1,
-                    6: {28: 0, 29: 0, 41: False},
-                    7: 0,
-                },
-            }
-            if out[num] is None:
-                out[num] = []
-            out[num].append(entry)
+def _pgp_fs_attrs(entry: dict, order: int) -> dict:
+    target = entry[FS_TARGET]
+    out = {
+        "@fs_enabled": target[FST_ENABLED],
+        "@fs_label": l6helix.text(target[FST_LABEL]),
+        "@fs_ledcolor": target[FST_LEDCOLOR],
+        "@fs_momentary": bool(entry.get(FS_MOMENTARY, False)),
+    }
+    if order == 0:  # first of its switch, whatever its FS_ORDER says
+        out["@fs_primary"] = True
     return out
 
 
+def _cursor_block(group: str | None, dsp0: dict) -> int:
+    if group == "input":
+        return 0
+    if group == "output":
+        return 1 + sum(1 for k in dsp0 if k.startswith("block"))
+    return _block_key_to_slot(group) + 1 if group else 1
+
+
+def _param_ref(bk: str, pname: str, dsp0: dict) -> dict | None:
+    """Reference to a named parameter, or None if the model doesn't have it."""
+    info = catalog.model_info(dsp0.get(bk, {}).get("@model", ""))
+    if info is None or pname not in (info.param_order or ()):
+        return None
+    idx = info.param_order.index(pname)
+    first_extra = sum(1 for p in info.param_order if not p.startswith("@"))
+    extra = idx >= first_extra
+    return {28: 0, REF_PARAM: idx - first_extra if extra else idx, REF_EXTRA: extra}
+
+
+def _pgp_to_fs_entry(entry: dict, target: dict) -> dict:
+    return {
+        FS_ORDER: 0 if entry.get("@fs_primary") else 999,
+        FS_TARGET: target,
+        FS_MOMENTARY: bool(entry.get("@fs_momentary", False)),
+        14: "\x00",
+        13: False,
+        FS_COLOR_INDEX: 0,
+        FS_COLOR_CUSTOM: False,
+    }
+
+
+def _pgp_to_footswitch(tone_fs: dict, tone_ctl: dict, dsp0: dict) -> dict:
+    groups: list = [None] * 9
+
+    def add(gi: int, attrs: dict, target: dict) -> None:
+        target = {
+            FST_KIND: target.pop(FST_KIND),
+            FST_LABEL: attrs.get("@fs_label", "") + "\x00",
+            FST_LEDCOLOR: attrs.get("@fs_ledcolor", 0),
+            FST_ENABLED: bool(attrs.get("@fs_enabled", True)),
+            **target,
+        }
+        groups[gi] = (groups[gi] or []) + [_pgp_to_fs_entry(attrs, target)]
+
+    for bk, attrs in tone_fs.items():
+        gi = attrs.get("@fs_index", 1) - 1
+        if gi < len(groups):  # beyond: bypass by expression, see controllers
+            add(gi, attrs, {
+                FST_KIND: FST_KIND_BYPASS, FST_BLOCK: _block_key_to_slot(bk) + 1,
+            })
+    for bk, params in tone_ctl.items():
+        for pname, attrs in params.items():
+            gi = attrs["@controller"] - CTRL_FS1
+            ref = _param_ref(bk, pname, dsp0)
+            if ref is not None and 0 <= gi < FS_GROUP_EXP_TOE:
+                add(gi, attrs, {
+                    FST_KIND: FST_KIND_PARAM,
+                    FST_BLOCK: _block_key_to_slot(bk) + 1,
+                    2: 0,
+                    FST_PARAM_REF: ref,
+                })
+    for group in groups:
+        if group:
+            group.sort(key=lambda e: e[FS_ORDER])
+            for idx, entry in enumerate(group):
+                entry[FS_ORDER] = idx
+    return {7: 2, FS_GROUPS: groups}
+
+
+def _pgp_to_controllers(
+    tone_ctl: dict, tone_fs: dict, dsp0: dict
+) -> tuple[list, dict[tuple[str, str], int]]:
+    """body[4], and the index of the per-snapshot values of (block, param)."""
+    groups: list = [None] * 12
+    indexes: dict[tuple[str, str], int] = {}
+    found = [
+        (info["@controller"], bk, pname, info, ref)
+        for bk, params in tone_ctl.items()
+        for pname, info in params.items()
+        if (ref := _param_ref(bk, pname, dsp0)) is not None
+    ]
+    found = [f for f in found if 0 < f[0] < len(groups)]
+    for index, (num, bk, pname, info, ref) in enumerate(
+        sorted(found, key=lambda f: f[0])
+    ):
+        indexes[(bk, pname)] = index
+        groups[num] = (groups[num] or []) + [{
+            CTL_INDEX: index,
+            CTL_DEF: {
+                CTLD_NUM: num,
+                1: 4,
+                CTLD_MIN: info.get("@min", 0.0),
+                CTLD_MAX: info.get("@max", 1.0),
+                CTLD_KIND: CTL_KIND_PARAM,
+                CTLD_BLOCK: _block_key_to_slot(bk) + 1,
+                CTLD_REF: ref,
+                7: 0,
+            },
+        }]
+    index = len(found)
+    for bk, info in tone_fs.items():
+        num = info.get("@fs_index", 1) - PGP_EXP_BYPASS_BASE
+        if num not in (1, 2):
+            continue
+        groups[num] = (groups[num] or []) + [{
+            CTL_INDEX: index,
+            CTL_DEF: {
+                CTLD_NUM: num,
+                1: 4,
+                CTLD_MIN: None,
+                CTLD_MAX: None,
+                CTLD_KIND: CTL_KIND_BYPASS,
+                CTLD_BLOCK: _block_key_to_slot(bk) + 1,
+                CTLB_POSITION: info.get("@position", 5),
+                CTLB_WAIT: info.get("@wait", 300),
+                CTLB_OVERTHRESH: bool(info.get("@overthresh", False)),
+            },
+        }]
+        index += 1
+    return groups, indexes
+
+
 def _pgp_to_global(tone_global: dict) -> dict:
-    return {l6helix.GLOBAL_TEMPO: tone_global.get("@tempo", 120.0)}
+    # Keys 30-56 are the same in every preset seen; their meaning is unknown.
+    return {
+        l6helix.GLOBAL_TEMPO: tone_global.get("@tempo", 120.0),
+        30: 0, 45: 0, 46: -0.1, 47: -0.1, 48: 0, 49: True,
+        50: 0, 51: 0, 52: 0, 53: 0, 54: 0, 55: 0, 56: False,
+    }
 
 
 def _pgp_to_meta(data: dict) -> dict:
@@ -1250,18 +1377,13 @@ def _pgp_to_meta(data: dict) -> dict:
     meta = data.get("meta", {})
     sha = meta.get("build_sha", "")
     return {
-        35: dev_ver,
         36: "P34\x00",
+        35: dev_ver,
         37: (sha + "\x00") if sha else "",
     }
 
 
-def _pgp_to_snapshots(tone: dict) -> dict:
-    ctl_map: dict[tuple[str, str], int] = {}
-    for bk, params in tone.get("controller", {}).get("dsp0", {}).items():
-        for pname, ctl_info in params.items():
-            ctl_map[(bk, pname)] = ctl_info["@controller"]
-
+def _pgp_to_snapshots(tone: dict, indexes: dict[tuple[str, str], int]) -> dict:
     global_info = tone.get("global", {})
     current_snapshot = global_info.get("@current_snapshot", 0)
     pedalstate = global_info.get("@pedalstate", 0)
@@ -1279,25 +1401,17 @@ def _pgp_to_snapshots(tone: dict) -> dict:
             enables.append([False, enabled])
         enables.append([False, True])
 
-        ctl_values = []
-        for ctl_num in range(1, 65):
-            found = False
-            for (bk, pname), ctl_n in ctl_map.items():
-                if ctl_n == ctl_num and bk in snap_controllers:
-                    if pname in snap_controllers[bk]:
-                        sc = snap_controllers[bk][pname]
-                        ctl_values.append([
-                            bool(sc.get("@fs_enabled", False)),
-                            ctl_num - 1,
-                            sc.get("@value"),
-                        ])
-                        found = True
-                        break
-            if not found:
-                ctl_values.append([False, 64, None])
+        ctl_values = [[False, SNAP_CTL_NONE, None] for _ in range(64)]
+        for (bk, pname), index in indexes.items():
+            sc = snap_controllers.get(bk, {}).get(pname)
+            if sc is not None:
+                ctl_values[index] = [
+                    bool(sc.get("@fs_enabled", False)), index, sc.get("@value"),
+                ]
 
         snap_list.append({
             l6helix.SNAP_VALID: bool(snap_data.get("@valid", False)),
+            1: [[24, False, [0] * 7] for _ in range(19)],
             SNAP_CTL_VALUES: ctl_values,
             l6helix.SNAP_ENABLES: enables,
             l6helix.SNAP_NAME: (
@@ -1310,6 +1424,9 @@ def _pgp_to_snapshots(tone: dict) -> dict:
 
     return {
         l6helix.SNAPS_CURRENT: current_snapshot,
+        7: 0,
         SNAPS_PEDALSTATE: pedalstate,
+        9: 12,
         l6helix.SNAPS_LIST: snap_list,
+        13: [True] * 12,
     }
