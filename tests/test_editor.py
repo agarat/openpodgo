@@ -910,3 +910,85 @@ def test_to_pgp_drops_unnamed_non_snapshottable_tail():
     ir = next(b for b in ed.to_pgp(name="IR")["data"]["tone"]["dsp0"].values()
               if isinstance(b, dict) and b.get("@model") == "HD2_ImpulseResponse1024Mono")
     assert {k for k in ir if not k.startswith("@")} == {"Index", "LowCut", "HighCut", "Mix", "Level"}
+
+
+# --- controllers carry their target block and parameter ---
+
+
+def _pgp_with_controllers() -> dict:
+    """A .pgp with every kind of controller on a delay (slot 7) and a wah (slot 1)."""
+    pgp = _editor().to_pgp("x")
+    tone = pgp["data"]["tone"]
+    info = catalog.model_info("HD2_DelayElephantManStereo")
+    tone["dsp0"]["block7"] = {
+        "@enabled": True, "@model": "HD2_DelayElephantManStereo", "@position": 7,
+        "@type": info.type, "@no_snapshot_bypass": False,
+        **{p: info.defaults[p] for p in info.param_order},
+    }
+    tone["controller"]["dsp0"]["block7"] = {
+        "Feedback": {"@controller": 11, "@min": 0.0, "@max": 0.5},
+        "Mix": {
+            "@controller": 5, "@min": 0.1, "@max": 0.9, "@fs_enabled": False,
+            "@fs_label": "Mix", "@fs_ledcolor": 462860, "@fs_momentary": False,
+            "@fs_primary": True,
+        },
+        "@trails": {"@controller": 2, "@min": False, "@max": True},
+    }
+    tone["footswitch"]["dsp0"].pop("block7", None)
+    tone["footswitch"]["dsp0"]["block1"] = {
+        "@fs_index": 15, "@overthresh": True, "@position": 5, "@wait": 300,
+    }
+    for i in range(4):
+        tone[f"snapshot{i}"]["controllers"]["dsp0"]["block7"] = {
+            "Feedback": {"@fs_enabled": False, "@value": 0.125 * i},
+            "Mix": {"@fs_enabled": False, "@value": 0.5},
+            "@trails": {"@fs_enabled": False, "@value": True},
+        }
+    return pgp
+
+
+def test_controllers_survive_import_and_export():
+    pgp = _pgp_with_controllers()
+    ed, warnings = editor.PresetEditor.from_pgp(pgp)
+    assert not warnings
+    ed = editor.PresetEditor(l6helix.parse_blob(ed.to_blob()))
+    got, want = ed.to_pgp("x")["data"]["tone"], pgp["data"]["tone"]
+    _approx_equal(got["controller"], want["controller"], "controller")
+    for i in range(4):
+        _approx_equal(
+            got[f"snapshot{i}"]["controllers"], want[f"snapshot{i}"]["controllers"],
+            f"snapshot{i}",
+        )
+    assert got["footswitch"]["dsp0"]["block1"] == want["footswitch"]["dsp0"]["block1"]
+    assert "block7" not in got["footswitch"]["dsp0"]  # Mix is not a bypass
+    assert ed.controller_assignment(7, 1)["source"] == "Snapshots"
+
+
+def test_controllers_follow_a_moved_block():
+    ed, _ = editor.PresetEditor.from_pgp(_pgp_with_controllers())
+    before = ed.to_pgp("x")["data"]["tone"]["controller"]["dsp0"]
+    ed.move_block(7, 8)
+    after = ed.to_pgp("x")["data"]["tone"]["controller"]["dsp0"]
+    assert after["block8"] == before["block7"]
+    assert "block7" not in after
+
+
+def test_clearing_one_controller_keeps_the_others():
+    ed, _ = editor.PresetEditor.from_pgp(_pgp_with_controllers())
+    names = catalog.model_info("HD2_DelayElephantManStereo").param_order
+    ed.clear_controller_assign(7, names.index("@trails"))  # EXP 2, like the volume
+    left = ed.to_pgp("x")["data"]["tone"]["controller"]["dsp0"]
+    assert set(left["block7"]) == {"Feedback", "Mix"}
+    assert left["block0"]["Pedal"]["@controller"] == 2
+    ed.clear_controller_assign(7, names.index("Mix"))
+    assert all(
+        e[11][0] == 1 for g in ed.body[3][8] for e in g or []
+    )  # its footswitch entry is gone too
+
+
+def test_from_pgp_writes_every_section_the_pedal_stores():
+    ed, _ = editor.PresetEditor.from_pgp(_pgp_with_controllers())
+    stored = _editor().body
+    assert set(ed.body) == set(stored)
+    assert set(ed.body[10]) == set(stored[10])
+    assert set(ed.body[10][10][0]) == set(stored[10][10][0])

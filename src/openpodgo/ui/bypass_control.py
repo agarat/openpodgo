@@ -359,9 +359,9 @@ class BypassControlPanel(QWidget):
             return "Select a block to assign bypass or controllers."
         if not is_bypass and current is None:
             return (
-                "Creating a controller on this parameter requires RE/harvest "
-                "from the pedal (see spec 09). Min/Max and clear are available "
-                "for existing controllers."
+                "Creating a controller on this parameter is not supported yet: "
+                "do it on the pedal. Min/Max and clear are available for "
+                "existing controllers."
             )
         return ""
 
