@@ -3,6 +3,7 @@ right; without a pedal there is no error modal (offline state + Reconnect)."""
 
 import os
 import time
+from collections import deque
 import types
 
 import pytest
@@ -228,6 +229,80 @@ def test_eco_de_dos_chain_writes_seguidos_no_dispara_reread(app):
     assert not win._chain_reread_timer.isActive()
 
 
+# --- block focus on the pedal (spec 12: op 78 selects the block) ---
+
+
+class _FakeDevice:
+    """Records select_block calls instead of touching USB."""
+
+    connected = True
+
+    def __init__(self) -> None:
+        self.selected: list[int] = []
+
+    def select_block(self, block_index: int) -> bool:
+        self.selected.append(block_index)
+        return True
+
+
+def test_seleccionar_bloque_lo_selecciona_en_el_pedal(app):
+    """Selecting a block sends op 78 with the raw block index, so the pedal's
+    own screen and knobs follow the app (spec 12)."""
+    win = _window(app)
+    ed = _load_preset(win)
+    device = _FakeDevice()
+    win.device = device
+    win.editor_view.device = device
+
+    slot = next(i for i, b in enumerate(ed.preset.chain) if b is not None)
+    win.editor_view.select_slot(slot)
+
+    assert device.selected == [ed.block_index(slot)]
+
+
+def test_seleccionar_input_usa_su_indice(app):
+    win = _window(app)
+    ed = _load_preset(win)
+    device = _FakeDevice()
+    win.device = device
+    win.editor_view.device = device
+
+    win.editor_view.select_io("input")
+
+    assert device.selected == [ed.io_block_index("input")]
+
+
+def test_slot_vacio_no_selecciona_nada(app):
+    win = _window(app)
+    _load_preset(win)
+    device = _FakeDevice()
+    win.device = device
+    win.editor_view.device = device
+    win.editor_view.select_slot(9)   # empty slot in the fixture
+    assert device.selected == []
+
+
+def test_seleccion_durante_un_read_queda_pendiente(app):
+    """A write during a read stream is refused (and would freeze the UI): the
+    selection waits for the worker to finish (spec 14)."""
+    win = _window(app)
+    ed = _load_preset(win)
+    device = _FakeDevice()
+    win.device = device
+    win.editor_view.device = device
+
+    slot = next(i for i, b in enumerate(ed.preset.chain) if b is not None)
+    win._workers.add(object())        # simulate a read in flight
+    try:
+        win.editor_view.select_slot(slot)
+        assert device.selected == []  # postponed, not lost
+    finally:
+        win._workers.clear()
+
+    win._flush_pending_block_select()
+    assert device.selected == [ed.block_index(slot)]
+
+
 def test_quit_shortcut_is_bound_once(app):
     # Qt fires neither action when two shortcuts in a window share a key.
     from PySide6.QtGui import QAction, QKeySequence, QShortcut
@@ -341,3 +416,21 @@ def test_export_zip_write_error_is_not_a_disconnection(app, monkeypatch):
     assert warnings and "Could not write the file" in warnings[0]
     assert win.librarian.list.count() == 1  # not switched to offline
     win.device = main_window.PodGo()
+
+
+def test_late_echo_does_not_move_the_slider_and_extras_map_to_the_tail(app):
+    win = _window(app)
+    ed = _load_preset(win)
+    slot = next(i for i, b in enumerate(ed.preset.chain) if b and b.model_id == 366)
+    blk = ed.block_index(slot)
+    ed.set_param(slot, 0, 0.75)
+    win.editor_view.inspector.edit._sent[(blk, 0, False)] = deque([0.5, 0.75])
+    win._on_param_from_device(blk, 0, 0.5)
+    assert ed.preset.chain[slot].params[0] == 0.75  # ours, but older
+    win._on_param_from_device(blk, 0, 0.5)
+    assert ed.preset.chain[slot].params[0] == 0.5  # a real change on the pedal
+
+    node = ed.params_node(slot)
+    node[l6helix.PARAMS_SNAPSHOTTABLE] = len(node[l6helix.PARAMS_VALUES]) - 1
+    win._on_param_from_device(blk, 0, 0.25, extra=True)
+    assert ed.preset.chain[slot].params[-1] == 0.25
