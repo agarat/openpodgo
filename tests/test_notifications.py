@@ -87,10 +87,9 @@ def test_controller_assign_changed():
     assert ev["data"]["block"] == 2
 
 
-def test_bypass():
+def test_block_selected_is_not_a_bypass():
     raw = _notif({105: 39, 106: {82: 1, 68: 3, 121: 19, 106: {98: 8, 26: 0}}})
-    assert parse_notification(raw) == {
-        "type": "bypass", "data": {"block": 8, "param": 0}}
+    assert parse_notification(raw) is None
 
 
 def test_bypass_state_explicito():

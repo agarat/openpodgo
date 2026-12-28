@@ -8,9 +8,16 @@ and adapted to the POD Go (`0e41:4247`). It runs on Linux and macOS.
 
 ## Screenshots
 
-![Main window](/docs/img/main-window.png)
-![Model selection](/docs/img/model-selection.png)
-![Footswitch assign](/docs/img/footswitch-assign.png)
+With the neutral icons it ships with (see [Icons & artwork](#icons--artwork)).
+
+**Editing a block**
+![Main window: preset list, signal chain and the parameters of a block](/docs/img/main-window.png)
+
+**Choosing a model**
+![Model selection: categories and models for the block](/docs/img/model-selection.png)
+
+**Footswitch and pedal assignments**
+![Bypass / Control panel: the block is assigned to FS4](/docs/img/footswitch-assign.png)
 
 > ⚠️ **Unofficial.** This project is not affiliated with, endorsed by, or
 > supported by Yamaha Guitar Group / Line 6. Use at your own risk. See
@@ -29,7 +36,8 @@ and adapted to the POD Go (`0e41:4247`). It runs on Linux and macOS.
 - **Visual chain editor** (PySide6, dark theme) — signal-flow view, block
   inspector, model swapping, parameter editing, bypass/controller assignment,
   snapshots, and bidirectional live-sync (changes on the pedal update the UI).
-- **`.pgp` import/export** compatible with the POD Go Edit / CustomTone format.
+- **`.pgp` import/export** compatible with the POD Go Edit / CustomTone format,
+  and export of a whole setlist to a `.zip` of `.pgp` files.
 - **MIDI** helpers for scripts (the app itself only uses USB): program change,
   setlist select, snapshots, footswitches, tap — over ALSA (`amidi`) on Linux and
   over CoreMIDI on macOS.
@@ -113,6 +121,15 @@ automatically — openpodgo picks the libusb build that actually loads.
 ```bash
 python -m openpodgo.app        # or: openpodgo   (launches the UI)
 ```
+
+- **Click a preset** to load it on the pedal.
+- **Click a block** to edit it, **double-click** it to turn it on or off, and
+  **drag** it to move it. *Models* changes the model; *FS* (or `Ctrl+B`) opens the
+  footswitch and pedal assignments.
+- You hear every change right away, but it is only kept when you **save** (disk
+  icon). Save writes to the slot the loaded preset came from.
+- **Importing** a `.pgp` replaces the preset stored in the slot, after asking you.
+- The looper block cannot be imported or exported yet.
 
 ## Icons & artwork
 

@@ -310,14 +310,12 @@ class PodGo:
                  block_index, param_idx, value, ok)
         return ok
 
-    def set_model(
-        self, block_index: int, wire_id: int, no_snapshot_bypass: bool = False
-    ) -> bool:
+    def set_model(self, block_index: int, wire_id: int) -> bool:
         """Change the model of the block at `block_index` to `wire_id` (#3).
 
         Vendor packet (op 40), RE from change-pedal-from-app.pcapng:
-        ``{100: 40, 101: {98: block_index, 100: {23: no_snapshot_bypass,
-        25: wire_id, 26: -1}}}``. The pedal loads the model with its defaults
+        ``{100: 40, 101: {98: block_index, 100: {23: False, 25: wire_id,
+        26: -1}}}`` (23: see `l6helix.MODEL_PAIRED`). The pedal loads the model with its defaults
         and notifies the change (op 49/31 with 79=True) via the event channel.
 
         The pedal drops the parameter assignments of the block. A refusal is
@@ -326,7 +324,7 @@ class PodGo:
         return self._write_command(
             lambda: {102: _write_tx_id(), 100: 40,
                      101: {98: block_index,
-                           100: {23: no_snapshot_bypass, 25: wire_id, 26: -1}}},
+                           100: {23: False, 25: wire_id, 26: -1}}},
             f"set_model(blk={block_index}, wire_id={wire_id})",
         )
 

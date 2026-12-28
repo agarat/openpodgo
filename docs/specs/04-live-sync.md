@@ -7,7 +7,7 @@ Bidirectional app ↔ pedal sync status and pending items.
 - `NotificationReader` polls the event channel (0x03F0→0x1002) and emits each
   notification. `MainWindow._on_device_event` dispatches by type.
 - Handled types: `set_param` (op 30), `bypass_state` (op 49, absolute state),
-  `bypass` (op 39, legacy), `snapshot` (op 42/46), `preset_loaded` (op 8),
+  `snapshot` (op 42/46), `preset_loaded` (op 8),
   `tempo` (op 22). See `src/openpodgo/notifications.py`.
 - App→pedal writes: `set_param`, `set_snapshot`, `change_preset`,
   `save_preset` and now `set_model` (op 40, #3).
@@ -37,7 +37,7 @@ Original symptom: pressing the toe switch of the wah didn't reflect the block
 state change in the UI.
 
 **Cause (confirmed with pedal captures, fw v2.01):** the wah toe does NOT emit
-`OP_BYPASS` (op 39). It emits **op 49** with the *absolute* block state:
+op 39 (which is "block selected", see [spec 12](12-block-focus.md)). It emits **op 49** with the *absolute* block state:
 
 ```
 op 49  body={105:49, 106:{82:0, 68:5, 121:17, 106:{98:<block>, 59:<enabled>}}}
@@ -53,7 +53,8 @@ op 49  body={105:49, 106:{82:0, 68:5, 121:17, 106:{98:<block>, 59:<enabled>}}}
 **Fix:** `parse_notification` decodes op 49 (with key 59) as a new
 `bypass_state` event `{block, enabled}`. `_on_bypass_state_from_device` applies
 the absolute `enabled` to the slot (with guard `block.enabled == enabled` → no-op).
-The old `bypass` dispatch (op 39, toggle) was removed.
+The old `bypass` dispatch (op 39, toggle) was removed: op 39 only reports the
+selected block.
 
 ### Resolved side effect: bypass flicker from the app
 

@@ -314,8 +314,6 @@ class PresetEditor:
         if entry is not None:
             entry[FS_TARGET][FST_ENABLED] = enabled
             entry[FS_TARGET][FST_LEDCOLOR] = self._auto_led_color(slot, enabled)
-        if self.preset.chain[slot].no_snapshot_bypass:
-            return
         snaps = self.body.get(l6helix.BODY_SNAPSHOTS) or {}
         states = snaps.get(l6helix.SNAPS_LIST) or []
         current = snaps.get(l6helix.SNAPS_CURRENT, 0)
@@ -453,7 +451,7 @@ class PresetEditor:
                 l6helix.PARAMS_VALUES: values,
             },
             l6helix.BLK_MODEL: {
-                l6helix.MODEL_NO_SNAPSHOT_BYPASS: False,
+                l6helix.MODEL_PAIRED: False,
                 l6helix.MODEL_ID: info.wire_id,
                 l6helix.MODEL_UNKNOWN_26: -1,
             },
@@ -1029,9 +1027,8 @@ class PresetEditor:
             # the default (validated in both fixtures).
             block["@bypassvolume"] = 1.0
         block |= {
-            "@no_snapshot_bypass": payload[l6helix.BLK_MODEL].get(
-                l6helix.MODEL_NO_SNAPSHOT_BYPASS, False
-            ),
+            # Its place in the blob is not known; False in every official file seen.
+            "@no_snapshot_bypass": False,
             "@position": position,
             "@type": info.type,
         }
@@ -1311,9 +1308,7 @@ def _pgp_to_block(value: dict, info: catalog.ModelInfo) -> dict:
                 l6helix.PARAMS_VALUES: [],
             },
             l6helix.BLK_MODEL: {
-                l6helix.MODEL_NO_SNAPSHOT_BYPASS: bool(
-                    value.get("@no_snapshot_bypass", False)
-                ),
+                l6helix.MODEL_PAIRED: False,
                 l6helix.MODEL_ID: info.wire_id,
                 l6helix.MODEL_UNKNOWN_26: -1,
             },

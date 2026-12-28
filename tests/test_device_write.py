@@ -46,7 +46,7 @@ def test_save_preset_builds_correct_packet():
 
 def test_set_model_builds_correct_packet():
     # RE of change-pedal-from-app.pcapng: op 40, payload {98: block_index,
-    # 100: model node {23: no_snapshot_bypass, 25: wire_id, 26: -1}}.
+    # 100: model node {23: False, 25: wire_id, 26: -1}}.
     pkt = packets.build_vendor_write(
         {102: 1013, 100: 40, 101: {98: 5, 100: {23: False, 25: 433, 26: -1}}},
         seq=0x70, cmd=0x04,

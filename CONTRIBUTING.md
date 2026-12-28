@@ -1,7 +1,7 @@
 # Contributing to openpodgo
 
 Thanks for your interest! openpodgo is a community reverse-engineering project
-for the Line 6 POD Go on Linux. Contributions of all kinds are welcome.
+for the Line 6 POD Go on Linux and macOS. Contributions of all kinds are welcome.
 
 ## Ground rules
 
@@ -21,7 +21,7 @@ python -m pytest
 ```
 
 The test suite is **fully offline** — it needs no pedal and no proprietary
-resources. In a fresh clone it runs 315 tests; ~28 more are skipped because they
+resources. In a fresh clone it runs more than 400 tests; a few are skipped because they
 require the official POD Go Edit resources or your own captures locally (see the
 skip guards in `tests/`).
 
@@ -37,7 +37,7 @@ USB vendor interface.
 
 ## Where help is most valuable
 
-- Validation against POD Go firmware versions other than **v2.01**.
+- Validation against POD Go firmware versions other than **v2.50**.
 - Filling in reverse-engineering gaps flagged in `docs/specs/`.
 - UI polish and bug fixes.
 

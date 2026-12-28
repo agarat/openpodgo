@@ -1,5 +1,8 @@
 # Spec 10 — macOS support
 
+> Since [spec 16](16-audit-fixes.md) the app only uses USB: the MIDI backends
+> remain for scripts and the status bar no longer shows a MIDI port.
+
 Status: ✅ resolved (code + offline tests; verified live on macOS 26 / Apple
 Silicon against a real POD Go `0e41:4247`).
 
