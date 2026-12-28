@@ -6,3 +6,11 @@ on:
 jobs:
   test:
     uses: ./.github/workflows/tests.yml
+
+  # Informative, not required to merge, and releases do not wait for it: GitHub
+  # often has no macOS runner free. The suite is the same, so one Python is enough.
+  macos:
+    uses: ./.github/workflows/tests.yml
+    with:
+      os: macos-latest
+      python-versions: '["3.12"]'

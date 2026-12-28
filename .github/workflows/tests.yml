@@ -2,20 +2,21 @@ name: Tests
 
 on:
   workflow_call:
+    inputs:
+      os:
+        type: string
+        default: ubuntu-latest
+      python-versions:  # JSON list
+        type: string
+        default: '["3.10", "3.11", "3.12"]'
 
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.10", "3.11", "3.12"]
-        include:
-          # Second supported platform: the suite is the same and fully offline,
-          # so one interpreter on macOS is enough to catch CoreMIDI regressions.
-          - os: macos-latest
-            python-version: "3.12"
+        python-version: ${{ fromJSON(inputs.python-versions) }}
 
     steps:
       - uses: actions/checkout@v4
