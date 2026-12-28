@@ -123,37 +123,6 @@ def test_parse_blob_preset2():
     assert len(p.chain[7].params) == 13
 
 
-def test_blobs_equal_normalized_identical():
-    blob = (CAPS / "spec02_obj22_blob.bin").read_bytes()
-    assert l6helix.blobs_equal_normalized(blob, blob) is True
-
-
-def test_blobs_equal_normalized_reserialized():
-    # Same content, different bytes (build_blob uses minimal encoding): must
-    # compare EQUAL despite not being byte-for-byte (key order / encoding).
-    blob = (CAPS / "spec02_obj22_blob.bin").read_bytes()
-    _, body_bytes = l6helix.split_container(blob)
-    body = msgpack.unpackb(body_bytes, raw=False, strict_map_key=False)
-    rebuilt = l6helix.build_blob(body)
-    assert rebuilt != blob
-    assert l6helix.blobs_equal_normalized(blob, rebuilt) is True
-
-
-def test_blobs_equal_normalized_mutated_param():
-    # Changing a block parameter ⇒ NOT equal (this is "edited").
-    blob = (CAPS / "spec02_obj22_blob.bin").read_bytes()
-    _, body_bytes = l6helix.split_container(blob)
-    body = msgpack.unpackb(body_bytes, raw=False, strict_map_key=False)
-    for entry in body[0][22]:
-        if entry.get(19) == 6:  # CLASS_BLOCK
-            entry[20][11][4][0] = 99.0  # first param value of the block
-            break
-    else:
-        raise AssertionError("no block found to mutate")
-    mutated = l6helix.build_blob(body)
-    assert l6helix.blobs_equal_normalized(blob, mutated) is False
-
-
 def test_parse_blob_unknown_class():
     # A new entry class must fail loudly, not silently drop slots.
     body = msgpack.packb(

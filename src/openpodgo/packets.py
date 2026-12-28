@@ -278,7 +278,6 @@ WRITE_FRAME_MAX = 512
 def _write_frame_header(seq: int, cursor: int, data_len: int, cmd: int) -> bytearray:
     """16 B header for a write channel frame (u16 length in [0:2])."""
     pkt = bytearray(16)
-    frame_len = 16 + data_len  # bytes after the header counted in data_len
     pkt[0:2] = (8 + data_len).to_bytes(2, "little")  # lenf field = total - 8
     pkt[3] = 0x18
     pkt[4] = WRITE_SRC & 0xFF

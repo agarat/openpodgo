@@ -256,7 +256,9 @@ class BypassControlPanel(QWidget):
         sl = QSlider(Qt.Horizontal)
         sl.setRange(0, 1000)
         spin = ValueSpinBox(0.0, 1.0)
-        sl.sliderMoved.connect(lambda pos, s=spin: s.setValue(pos / 1000))
+        sl.sliderMoved.connect(lambda pos, s=spin: s.setValue(
+            s.minimum() + (s.maximum() - s.minimum()) * pos / 1000
+        ))
         sl.sliderReleased.connect(self._commit_minmax)
         spin.editingFinished.connect(self._commit_minmax)
         return sl, spin
@@ -265,6 +267,7 @@ class BypassControlPanel(QWidget):
 
     def show_block(self, editor: PresetEditor, slot: int) -> None:
         """Loads the block's assignments for the given slot into the panel."""
+        param = self.param_menu.currentIndex() if slot == self.slot else 0
         self.editor = editor
         self.slot = slot
         block = editor.preset.chain[slot] if slot is not None else None
@@ -282,7 +285,9 @@ class BypassControlPanel(QWidget):
             ctl = editor.controller_assignment(slot, idx)
             src = ctl["source"] if ctl else None
             self.param_menu.addItem(self._param_label(pname.lstrip("@"), src), idx)
-        self.param_menu.setCurrentIndex(0)
+        self.param_menu.setCurrentIndex(
+            param if 0 <= param < self.param_menu.count() else 0
+        )
         self.param_menu.blockSignals(False)
         self._render_for_param()
 
@@ -339,10 +344,22 @@ class BypassControlPanel(QWidget):
         self._minmax.setVisible(show_mm)
         if show_mm:
             ctl = ed.controller_assignment(slot, param)
-            self._set_slider(self.min_slider, self.min_spin, ctl["min"])
-            self._set_slider(self.max_slider, self.max_spin, ctl["max"])
+            limits = self._param_limits(param, ctl["min"], ctl["max"])
+            self._set_slider(self.min_slider, self.min_spin, ctl["min"], limits)
+            self._set_slider(self.max_slider, self.max_spin, ctl["max"], limits)
 
         self.status.setText(self._status_text(empty, is_bypass, current))
+
+    def _param_limits(self, param: int, *values) -> tuple[float, float]:
+        """Range of the parameter, widened to the values already assigned."""
+        lo, hi = 0.0, 1.0
+        md = catalog.lookup(self.editor.preset.chain[self.slot].model_id)
+        info = catalog.model_info(md.name) if md else None
+        if info is not None and param < len(md.params):
+            spec = info.params.get(md.params[param])
+            if spec is not None and None not in (spec.vmin, spec.vmax):
+                lo, hi = float(spec.vmin), float(spec.vmax)
+        return min(lo, *map(float, values)), max(hi, *map(float, values))
 
     def _selector_usable(self, name: str, is_bypass: bool) -> bool:
         if name == "None":
@@ -400,6 +417,13 @@ class BypassControlPanel(QWidget):
             return
         lo = self.min_spin.value()
         hi = self.max_spin.value()
+        ctl = self.editor.controller_assignment(self.slot, param)
+        # Leaving the field is not an edit (the spin box rounds to 4 decimals).
+        if ctl is not None and all(
+            abs(new - float(old)) < 1e-4
+            for new, old in ((lo, ctl["min"]), (hi, ctl["max"]))
+        ):
+            return
         try:
             self.editor.set_controller_min_max(self.slot, param, lo, hi)
         except ValueError:
@@ -458,10 +482,12 @@ class BypassControlPanel(QWidget):
             self.show_block(self.editor, self.slot)
 
     @staticmethod
-    def _set_slider(slider: QSlider, spin: ValueSpinBox, value: float) -> None:
+    def _set_slider(slider: QSlider, spin: ValueSpinBox, value, limits) -> None:
+        lo, hi = limits
         slider.blockSignals(True)
-        slider.setValue(int(round(float(value) * 1000)))
+        slider.setValue(round((float(value) - lo) / (hi - lo) * 1000))
         slider.blockSignals(False)
         spin.blockSignals(True)
+        spin.set_limits(lo, hi)
         spin.setValue(float(value))
         spin.blockSignals(False)

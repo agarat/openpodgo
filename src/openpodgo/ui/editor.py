@@ -2,14 +2,13 @@
 
 Signal Flow (input → 10 slots → output) + Inspector (Edit panel / embedded
 Model Select). All edits are in memory (PresetEditor over the raw body); the
-useful output is the .pgp export. Writing to the pedal will come with spec 03
-and connects on top of this same view.
+main window mirrors them to the pedal through the signals below.
 """
 
 from __future__ import annotations
 
-import json
 import logging
+import re
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -25,8 +24,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..editor import BYPASS_TARGETS, PresetEditor
+from ..editor import (
+    BYPASS_TARGETS,
+    InvalidPresetError,
+    PresetEditor,
+    UnknownModelError,
+)
 from ..l6helix import Preset
+from ..preset import load_pgp, save_pgp
 from .bypass_control import BypassControlPanel
 from .inspector import InspectorPanel
 from .names import short_name  # noqa: F401  (re-export: lo importan los tests)
@@ -42,8 +47,10 @@ class EditorView(QWidget):
     snapshot_selected = Signal(int)
     prev_requested = Signal()
     next_requested = Signal()
-    #: slot, enabled — emitted when local bypass is toggled and MIDI is sent
-    bypass_midi_sent = Signal(int, bool)
+    #: slot, enabled — the user turned a block on/off.
+    bypass_changed = Signal(int, bool)
+    #: slot — the user chose another model for it.
+    model_changed = Signal(int)
     #: emitted after reordering the chain in memory; MainWindow dumps the
     #: complete blob to the pedal (op 21) in the background.
     chain_write_requested = Signal()
@@ -110,7 +117,7 @@ class EditorView(QWidget):
         root.addWidget(self.inspector, 1)
 
         hint = QLabel(
-            "Double-click a block → toggles local bypass + MIDI. "
+            "Double-click a block to turn it on or off. "
             "'Export .pgp…' to import in POD Go Edit."
         )
         hint.setObjectName("hint")
@@ -124,20 +131,12 @@ class EditorView(QWidget):
         name: str,
         slot_text: str = "",
         keep_state: bool = False,
-        modified: bool = False,
     ) -> None:
         """Loads the active preset into the view.
 
-        `keep_state=True` (re-read after a reorder done ON the pedal):
-        preserves the selected slot (clamped to the new chain's range) and the
-        `modified` flag — a reorder IS an unsaved edit (#2), and the selection
-        must not jump to the first block (#4). In this path the `modified`
-        parameter is ignored (the reorder is its own edit).
-
-        With `keep_state=False` (real preset change) the first block is
-        selected and `self.modified` takes the value of `modified`: the pedal
-        may report the active preset as edited on connect (spec 06), in which
-        case it starts with ● instead of ○.
+        `keep_state=True` (re-read of the SAME preset, e.g. after a reorder or a
+        snapshot change) preserves the selected slot, clamped to the new chain,
+        and the unsaved-changes mark ●: the pedal still holds those edits.
         """
         prev_selected = self._selected
         prev_modified = self.modified
@@ -156,7 +155,7 @@ class EditorView(QWidget):
             self.modified = prev_modified
             self._selected = self._clamp_selection(prev_selected, pre)
         else:
-            self.modified = modified
+            self.modified = False
             self._selected = next(
                 (i for i, b in enumerate(pre.chain) if b is not None), None
             )
@@ -246,13 +245,18 @@ class EditorView(QWidget):
 
     def undo(self) -> None:
         if self.editor is not None and self.editor.undo():
-            self.modified = True
-            self._refresh()
+            self._after_history_step()
 
     def redo(self) -> None:
         if self.editor is not None and self.editor.redo():
-            self.modified = True
-            self._refresh()
+            self._after_history_step()
+
+    def _after_history_step(self) -> None:
+        # A value still queued belongs to the state just left.
+        self.inspector.edit.cancel_pending_writes()
+        self._mark_modified()
+        self._refresh()
+        self.chain_write_requested.emit()
 
     # --- actions (same API triggered by UI signals) ---
 
@@ -273,36 +277,17 @@ class EditorView(QWidget):
             return
         new_state = not block.enabled
         self.editor.set_bypass(slot, new_state)
-        self._selected = slot  # the op 33 refresh targets the selected block
+        self._selected = slot
         self._mark_modified()
         self._refresh()
-        self.bypass_midi_sent.emit(slot, new_state)
-        # There is no punctual vendor op for bypass yet (pending RE), and MIDI
-        # only reaches blocks assigned to a footswitch: synced via the complete
-        # blob dump (op 21), like assignments (issue #2).
-        self.chain_write_requested.emit()
+        self.bypass_changed.emit(slot, new_state)
 
     def apply_model(self, slot: int, model_name: str) -> None:
         self.editor.swap_model(slot, model_name)
         self._selected = slot
         self._mark_modified()
-        self._write_model_to_device(slot)
         self._refresh()
-
-    def _write_model_to_device(self, slot: int) -> None:
-        """Writes the model change to the pedal live (#3), if device exists.
-
-        Same pattern as the inspector's param write (direct, with the transport
-        lock). The pedal loads the model with its defaults.
-        """
-        if self.device is None:
-            return
-        try:
-            blk_idx = self.editor.block_index(slot)
-            wire_id = self.editor.preset.chain[slot].model_id
-            self.device.set_model(block_index=blk_idx, wire_id=wire_id)
-        except (ValueError, RuntimeError) as exc:
-            log.warning("set_model error: %s", exc)
+        self.model_changed.emit(slot)
 
     def move_block(self, from_slot: int, to_slot: int) -> None:
         """Reorders the chain in memory and requests dumping the blob to the pedal."""
@@ -328,17 +313,17 @@ class EditorView(QWidget):
         self.chain_write_requested.emit()
 
     def export_pgp(self, path) -> None:
-        doc = self.editor.to_pgp(name=self.preset_name)
-        Path(path).write_text(
-            json.dumps(doc, indent=1, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        save_pgp(self.editor.to_pgp(name=self.preset_name), path)
 
     # --- handlers with dialog/menu ---
 
     def _snapshot_clicked(self, n: int) -> None:
+        self.show_snapshot(n)
+        self.snapshot_selected.emit(n)
+
+    def show_snapshot(self, n: int) -> None:
         for i, act in enumerate(self.toolbar.snapshot_actions):
             act.setChecked(i == n)
-        self.snapshot_selected.emit(n)
 
     def _block_menu(self, slot: int) -> None:
         menu = QMenu(self)
@@ -382,37 +367,41 @@ class EditorView(QWidget):
         self.chain_write_requested.emit()
 
     def _export_dialog(self) -> None:
-        default = f"{self.preset_name or 'preset'}.pgp"
+        if self.editor is None:
+            return
+        name = re.sub(r'[\\/:*?"<>|]', "_", self.preset_name) or "preset"
         path, _filter = QFileDialog.getSaveFileName(
-            self, "Export preset", default, "POD Go Preset (*.pgp)"
+            self, "Export preset", f"{name}.pgp", "POD Go Preset (*.pgp)"
         )
-        if path:
+        if not path:
+            return
+        try:
             self.export_pgp(path)
+        except (UnknownModelError, OSError) as exc:
+            QMessageBox.warning(
+                self, "Export preset", f"Could not export the preset:\n{exc}"
+            )
 
-    def _import_dialog(self) -> dict | None:
-        """Opens the .pgp import dialog and returns the dict, or None if cancelled."""
-        from ..preset import load_pgp
-
+    def _import_dialog(self) -> tuple[PresetEditor, str] | None:
+        """Asks for a .pgp; its (editor, name), or None if there is nothing to
+        import (cancelled, or a file that cannot be imported whole)."""
         path, _filter = QFileDialog.getOpenFileName(
             self, "Import preset", "", "POD Go Preset (*.pgp)"
         )
         if not path:
             return None
         try:
-            return load_pgp(Path(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Error", f"Could not import the preset:\n{exc}")
-            return None
-
-    def load_pgp(self, pgp: dict) -> bool:
-        """Loads a .pgp dict into the editor. Returns True if successful."""
-        ed, warnings = PresetEditor.from_pgp(pgp)
-        name = pgp.get("data", {}).get("meta", {}).get("name", "Imported")
-        if warnings:
-            QMessageBox.information(
-                self, "Unknown models",
-                "The following models were not found in the catalog and "
-                "were loaded as empty slots:\n\n" + "\n".join(warnings),
+            pgp = load_pgp(Path(path))
+            ed = PresetEditor.from_pgp(pgp)
+            name = (pgp["data"].get("meta") or {}).get("name") or "Imported"
+            return ed, name
+        except Exception as exc:  # noqa: BLE001 — a file can be broken anywhere
+            log.warning("import of %s failed: %r", path, exc)
+            detail = (
+                exc if isinstance(exc, (InvalidPresetError, OSError))
+                else "the file is damaged or is not a POD Go preset"
             )
-        self.set_preset(ed, name)
-        return True
+            QMessageBox.warning(
+                self, "Import preset", f"Could not import the preset:\n{detail}"
+            )
+            return None

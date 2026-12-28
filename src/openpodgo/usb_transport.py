@@ -11,6 +11,7 @@ be detached. Both questions are answered by :mod:`openpodgo.platform_support`.
 
 from __future__ import annotations
 
+import errno
 import logging
 import threading
 import time
@@ -50,6 +51,15 @@ DRAIN_TIMEOUT_MS = 50
 
 class TransportError(Exception):
     """Failure in the USB transport layer."""
+
+
+class DeviceGoneError(TransportError):
+    """The pedal is no longer on the bus (unplugged or powered off)."""
+
+
+def _transport_error(what: str, exc: usb.core.USBError) -> TransportError:
+    kind = DeviceGoneError if exc.errno == errno.ENODEV else TransportError
+    return kind(f"{what} failure: {exc}")
 
 
 @lru_cache(maxsize=1)
@@ -240,7 +250,7 @@ class UsbTransport:
         try:
             return self._dev.write(self._info.ep_out, data, timeout=timeout_ms)
         except usb.core.USBError as exc:
-            raise TransportError(f"bulk write failure: {exc}") from exc
+            raise _transport_error("bulk write", exc) from exc
 
     def read(self, timeout_ms: int = OP_TIMEOUT_MS) -> bytes:
         """Reads a packet from the bulk IN endpoint."""
@@ -249,7 +259,7 @@ class UsbTransport:
                 self._dev.read(self._info.ep_in, READ_BUFFER, timeout=timeout_ms)
             )
         except usb.core.USBError as exc:
-            raise TransportError(f"bulk read failure: {exc}") from exc
+            raise _transport_error("bulk read", exc) from exc
         if len(data) > 16 and data[4:6] == b"\xf0\x03" and data[11] == 0x04:
             self.events.append(data)
         return data
@@ -302,27 +312,6 @@ class UsbTransport:
     @property
     def lock(self) -> threading.Lock:
         return self._lock
-
-    def try_read_notification(self, timeout_ms: int = 50) -> bytes | None:
-        """Non-blocking read from IN endpoint.
-
-        Returns raw packet data if the lock could be acquired (no Worker
-        in progress) and data was available. Returns None if the lock is
-        held or no data arrived within timeout_ms.
-        """
-        if self._dev is None:
-            return None
-        if not self._lock.acquire(blocking=False):
-            return None
-        try:
-            arr = self._dev.read(self._info.ep_in, READ_BUFFER, timeout=timeout_ms)
-            return bytes(arr)
-        except usb.core.USBError as exc:
-            if "timeout" not in str(exc).lower():
-                log.warning("try_read_notification: %s", exc)
-            return None
-        finally:
-            self._lock.release()
 
     def __enter__(self) -> "UsbTransport":
         self.open()

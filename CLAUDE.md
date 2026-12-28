@@ -18,16 +18,16 @@ presets and UI are platform-agnostic.
 
 ```bash
 . .venv/bin/activate                   # activate the venv (always first)
-python -m pytest                       # 364 tests, all OFFLINE (no pedal)
+python -m pytest                       # all OFFLINE (no pedal)
 python -m pytest tests/test_editor.py  # a single file
 python -m pytest tests/test_editor.py::test_nombre   # a single test
 python -m openpodgo.app                 # launch the UI (or: openpodgo)
 ```
 
-Installation: `pip install -e '.[dev,ui]'`. Linux needs `libusb-1.0-0`, `alsa-utils`
-(`amidi`) and the udev rule (`99-podgo.rules` → `/etc/udev/rules.d/`, see README);
-macOS needs `libusb` (`brew install libusb`) and nothing else — MIDI goes through
-CoreMIDI and there are no udev rules.
+Installation: `pip install -e '.[dev,ui]'`. Linux needs `libusb-1.0-0`
+and the udev rule (`99-podgo.rules` → `/etc/udev/rules.d/`, see README);
+macOS needs `libusb` (`brew install libusb`) and nothing else. MIDI is only
+needed by `midi.py` (`amidi` from `alsa-utils` on Linux, CoreMIDI on macOS).
 
 **Important about tests:** all tests run without the pedal (mocks/fixtures from
 real captures). Hardware verification is manual and done by the pedal owner;
@@ -51,8 +51,9 @@ below it. From bottom to top:
    Three classes: `Session` (preset operations), `WriteSession` (write channel,
    with its own cursor) and `EventSession` (notification channel).
 4. **`device.py`** — `PodGo`, the high-level API used by the UI and scripts.
-   `connect`, `list_setlists`, `list_presets`, `active_preset`, `set_param`,
-   `set_model`, `write_chain_blob` (block reorder), `save_preset`,
+   `connect`, `list_setlists`, `list_presets`, `active_preset`, `read_preset`
+   (stored, without loading it), `set_param`, `set_bypass`, `set_model`,
+   `write_chain_blob` (block reorder), `save_preset`,
    `change_preset`, snapshots, and the event channel (`open_event_channel` /
    `poll_event`). Encapsulates transport + the three sessions.
 
@@ -83,7 +84,8 @@ changes → UI). It pauses/resumes to avoid competing with writes.
   tap) on top of a `MidiBackend` selected per OS by `default_backend()`:
   `midi_alsa.py` shells out to `amidi -S` (Linux), `midi_coremidi.py` talks to
   CoreMIDI through `ctypes` (macOS). Neither adds a native dependency, and
-  `MidiOut` (the public API used by the UI) stays platform-agnostic.
+  `MidiOut` (for `tools/` and scripts; the app only uses USB) stays
+  platform-agnostic.
 - **`platform_support.py`** — the only place that inspects `sys.platform`:
   OS name, `has_kernel_driver()` (udev detach on Linux), `find_libusb()` (with
   the macOS Homebrew/MacPorts paths) and the hints shown in the status bar.

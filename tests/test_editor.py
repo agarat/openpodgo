@@ -769,8 +769,7 @@ def test_from_pgp_roundtrip_a(preset_a):
     from openpodgo.preset import load_pgp
 
     pgp = load_pgp(preset_a)
-    ed, warnings = editor.PresetEditor.from_pgp(pgp)
-    assert not warnings, f"Unexpected warnings: {warnings}"
+    ed = editor.PresetEditor.from_pgp(pgp)
     rebuilt = ed.to_pgp("test")
     _assert_pgp_equivalent(rebuilt, pgp)
 
@@ -807,8 +806,7 @@ def test_from_pgp_full_roundtrip(preset_a):
     from openpodgo.preset import load_pgp
 
     pgp = load_pgp(preset_a)
-    ed, warnings = editor.PresetEditor.from_pgp(pgp)
-    assert not warnings, f"Unexpected warnings: {warnings}"
+    ed = editor.PresetEditor.from_pgp(pgp)
     rebuilt = ed.to_pgp("test")
     ta = rebuilt["data"]["tone"]
     tb = pgp["data"]["tone"]
@@ -913,9 +911,8 @@ def test_from_pgp_unknown_model():
             },
         },
     }
-    ed, warnings = editor.PresetEditor.from_pgp(pgp)
-    assert "FAKE_UnknownModel99" in warnings, f"Expected warning, got {warnings}"
-    assert ed.preset.chain[0] is None, "Unknown model should become empty slot"
+    with pytest.raises(editor.InvalidPresetError, match="FAKE_UnknownModel99"):
+        editor.PresetEditor.from_pgp(pgp)
 
 
 def test_from_pgp_roundtrip_preset2(preset_two):
@@ -923,8 +920,7 @@ def test_from_pgp_roundtrip_preset2(preset_two):
     from openpodgo.preset import load_pgp
 
     pgp = load_pgp(preset_two)
-    ed, warnings = editor.PresetEditor.from_pgp(pgp)
-    assert not warnings, f"Unexpected warnings: {warnings}"
+    ed = editor.PresetEditor.from_pgp(pgp)
     rebuilt = ed.to_pgp("test")
     ta = rebuilt["data"]["tone"]
     tb = pgp["data"]["tone"]
@@ -983,8 +979,7 @@ def _pgp_with_controllers() -> dict:
 
 def test_controllers_survive_import_and_export():
     pgp = _pgp_with_controllers()
-    ed, warnings = editor.PresetEditor.from_pgp(pgp)
-    assert not warnings
+    ed = editor.PresetEditor.from_pgp(pgp)
     ed = editor.PresetEditor(l6helix.parse_blob(ed.to_blob()))
     got, want = ed.to_pgp("x")["data"]["tone"], pgp["data"]["tone"]
     _approx_equal(got["controller"], want["controller"], "controller")
@@ -999,7 +994,7 @@ def test_controllers_survive_import_and_export():
 
 
 def test_controllers_follow_a_moved_block():
-    ed, _ = editor.PresetEditor.from_pgp(_pgp_with_controllers())
+    ed = editor.PresetEditor.from_pgp(_pgp_with_controllers())
     before = ed.to_pgp("x")["data"]["tone"]["controller"]["dsp0"]
     ed.move_block(7, 8)
     after = ed.to_pgp("x")["data"]["tone"]["controller"]["dsp0"]
@@ -1008,7 +1003,7 @@ def test_controllers_follow_a_moved_block():
 
 
 def test_clearing_one_controller_keeps_the_others():
-    ed, _ = editor.PresetEditor.from_pgp(_pgp_with_controllers())
+    ed = editor.PresetEditor.from_pgp(_pgp_with_controllers())
     names = catalog.model_info("HD2_DelayElephantManStereo").param_order
     ed.clear_controller_assign(7, names.index("@trails"))  # EXP 2, like the volume
     left = ed.to_pgp("x")["data"]["tone"]["controller"]["dsp0"]
@@ -1021,8 +1016,105 @@ def test_clearing_one_controller_keeps_the_others():
 
 
 def test_from_pgp_writes_every_section_the_pedal_stores():
-    ed, _ = editor.PresetEditor.from_pgp(_pgp_with_controllers())
+    ed = editor.PresetEditor.from_pgp(_pgp_with_controllers())
     stored = _editor().body
     assert set(ed.body) == set(stored)
     assert set(ed.body[10]) == set(stored[10])
     assert set(ed.body[10][10][0]) == set(stored[10][10][0])
+
+
+@pytest.mark.parametrize("doc", [None, [1], {}, {"hello": 1}, {"data": {"tone": {"dsp0": {}}}}])
+def test_from_pgp_rejects_what_is_not_a_preset(doc):
+    with pytest.raises(editor.InvalidPresetError):
+        editor.PresetEditor.from_pgp(doc)
+
+
+def test_from_pgp_rejects_another_device():
+    pgp = _editor().to_pgp("x")
+    pgp["data"]["device"] = 2162692  # HX Stomp
+    with pytest.raises(editor.InvalidPresetError, match="another device"):
+        editor.PresetEditor.from_pgp(pgp)
+
+
+def test_from_pgp_keeps_the_slots_and_the_wire_types():
+    pgp = _editor().to_pgp("x")
+    dsp0 = pgp["data"]["tone"]["dsp0"]
+    del dsp0["block0"]  # a missing slot must not shift the others
+    slot = _slot_of(_editor().preset, 366)
+    dsp0[f"block{slot}"]["Drive"] = 1  # JSON may drop the ".0"
+    ed = editor.PresetEditor.from_pgp(pgp)
+    assert ed.preset.chain[0] is None
+    assert ed.preset.chain[slot].model_id == 366
+    assert isinstance(ed.preset.chain[slot].params[0], float)
+
+
+def test_catalog_types_match_the_pedal():
+    """`_wire_value` relies on the catalog to tell int, float and bool."""
+    for block in filter(None, _editor().preset.chain):
+        md = catalog.lookup(block.model_id)
+        params = catalog.model_info(md.name).params
+        for name, value in zip(md.params, block.params):
+            assert type(editor._wire_value(value, params.get(name))) is type(value), name
+
+
+def test_bypass_is_recorded_in_the_snapshot_and_the_footswitch():
+    """What the pedal does with op 41 (compared live, fw 2.50): otherwise the
+    change is lost on the next snapshot change."""
+    ed = _editor()
+    slot = next(iter(ed.bypass_assignments()))
+    snaps = ed.body[l6helix.BODY_SNAPSHOTS]
+    current = snaps[l6helix.SNAPS_CURRENT]
+    enables = [s[l6helix.SNAP_ENABLES] for s in snaps[l6helix.SNAPS_LIST]]
+    others = [e[slot + 1][1] for i, e in enumerate(enables) if i != current]
+    new = not ed.preset.chain[slot].enabled
+    ed.set_bypass(slot, new)
+    assert ed.preset.chain[slot].enabled is new
+    assert enables[current][slot + 1][1] is new
+    assert [e[slot + 1][1] for i, e in enumerate(enables) if i != current] == others
+    assert ed._fs_entry(slot)[editor.FS_TARGET][editor.FST_ENABLED] is new
+
+
+def test_auto_led_color_follows_the_state_like_the_pedal():
+    ed = _editor()
+    for slot in ed.bypass_assignments():
+        stored = ed.footswitch_color(slot)  # written by the pedal
+        ed.set_bypass(slot, not ed.preset.chain[slot].enabled)
+        assert ed.footswitch_color(slot) != stored
+        ed.set_bypass(slot, not ed.preset.chain[slot].enabled)
+        assert ed.footswitch_color(slot) == stored
+    ed.clear_bypass_assign(2)
+    ed.set_bypass_assign(2, "FS6")  # a new assignment has its color too
+    assert ed.footswitch_color(2) == editor.AUTO_LED_COLORS["Dist"][
+        ed.preset.chain[2].enabled
+    ]
+
+
+def test_swap_model_drops_the_parameter_assignments_like_the_pedal():
+    ed = editor.PresetEditor.from_pgp(_pgp_with_controllers())
+    ed.set_bypass_assign(7, "FS6")
+    ed.swap_model(7, "HD2_DistTriangleFuzzMono")
+    assert not [c for c in ed._controller_entries() if c[1][5] == 8]
+    assert ed.bypass_target(7) == "FS6"  # the bypass assignment stays
+    assert ed.controller_assignment(0, 0) is not None  # other blocks too
+
+
+def test_min_max_keep_the_wire_type():
+    pgp = _pgp_with_controllers()
+    ed = editor.PresetEditor.from_pgp(pgp)
+    trails = catalog.model_info("HD2_DelayElephantManStereo").param_order.index("@trails")
+    ed.set_controller_min_max(7, trails, 0.0, 1.0)
+    got = ed.controller_assignment(7, trails)
+    assert (got["min"], got["max"]) == (False, True) and type(got["max"]) is bool
+
+
+def test_ir_table_and_stereo_survive_export():
+    pgp = _editor().to_pgp("x")
+    assert "irUuidTable" not in pgp["data"]["tone"]  # no table on the pedal either
+    table = {f"{i:03d}": "" for i in range(128)} | {"003": "0" * 32}
+    pgp["data"]["tone"]["irUuidTable"] = table
+    ed = editor.PresetEditor.from_pgp(pgp)
+    slot = _slot_of(ed.preset, 366)
+    ed.swap_model(slot, "VIC_ReverbDynRoomStereo")
+    tone = editor.PresetEditor(l6helix.parse_blob(ed.to_blob())).to_pgp("x")["data"]["tone"]
+    assert tone["irUuidTable"] == table
+    assert tone["dsp0"][f"block{slot}"]["@stereo"] is True

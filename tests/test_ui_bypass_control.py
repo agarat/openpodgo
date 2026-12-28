@@ -10,7 +10,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from openpodgo import editor, l6helix  # noqa: E402
+from openpodgo import catalog, editor, l6helix  # noqa: E402
 from openpodgo.ui.bypass_control import (  # noqa: E402
     AssignmentsListDialog,
     BypassControlPanel,
@@ -126,3 +126,29 @@ def test_empty_slot_does_not_crash(app):
     p.show_block(ed, 9)  # empty
     p._select("FS3")  # must not write or crash
     assert p._current_param() == -1
+
+
+def test_minmax_uses_the_range_of_the_parameter(app):
+    """Leaving the field used to turn a 1..19 assignment into 1..1."""
+    ed = _editor()
+    p = BypassControlPanel()
+    slot = 1  # Wah: EXP 1 on Pedal; point it at FcLow (Hz)
+    ctl = next(c for s, _i, c in ed._controllers_in_order() if s == slot)
+    name = catalog.lookup(ed.preset.chain[slot].model_id).params[1]
+    model = catalog.lookup(ed.preset.chain[slot].model_id).name
+    spec = catalog.model_info(model).params[name]
+    assert spec.vmax > 1
+    ctl[1][6][29] = 1
+    ctl[1][2], ctl[1][3] = float(spec.vmin), float(spec.vmax)
+    changes = []
+    p.changed.connect(lambda: changes.append(1))
+    p.show_block(ed, slot)
+    p.param_menu.setCurrentIndex(2)
+    p.max_spin.editingFinished.emit()  # focus out, nothing typed
+    a = ed.controller_assignment(slot, 1)
+    assert (a["min"], a["max"]) == (spec.vmin, spec.vmax) and not changes
+    middle = (spec.vmin + spec.vmax) / 2
+    p.max_spin.setValue(middle)
+    p.max_spin.editingFinished.emit()
+    assert ed.controller_assignment(slot, 1)["max"] == pytest.approx(middle)
+    assert changes and p.param_menu.currentIndex() == 2  # still on it

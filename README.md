@@ -30,20 +30,19 @@ and adapted to the POD Go (`0e41:4247`). It runs on Linux and macOS.
   inspector, model swapping, parameter editing, bypass/controller assignment,
   snapshots, and bidirectional live-sync (changes on the pedal update the UI).
 - **`.pgp` import/export** compatible with the POD Go Edit / CustomTone format.
-- **MIDI** helpers with one small platform abstraction: program change, setlist
-  select, snapshots, footswitches, tap — over ALSA (`amidi`) on Linux and over
-  CoreMIDI (no extra dependency) on macOS.
+- **MIDI** helpers for scripts (the app itself only uses USB): program change,
+  setlist select, snapshots, footswitches, tap — over ALSA (`amidi`) on Linux and
+  over CoreMIDI on macOS.
 
 ## What it does **not** do (yet) / limits
 
 - **It is unofficial and reverse-engineered.** A firmware update can change the
-  protocol and break things. Development has tracked POD Go firmware up to
-  **v2.01**; other versions are untested.
+  protocol and break things. Developed on POD Go firmware v2.00 to v2.01 and
+  checked on **v2.50**; other versions are untested.
 - **No proprietary assets are bundled.** Out of the box the UI uses neutral
   placeholder icons. To get the real artwork you copy it in yourself — see
   [Icons & artwork](#icons--artwork).
-- **Linux and macOS only.** Both are tested (Linux/ALSA and macOS/CoreMIDI);
-  Windows would need a MIDI backend (WinMM) and is untested.
+- **Linux and macOS only.** Windows is untested.
 - Some features are work-in-progress; see [`docs/specs/00-roadmap.md`](docs/specs/00-roadmap.md).
 - **Back up your presets.** Writing to hardware always carries risk.
 
@@ -95,7 +94,7 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 # then reconnect the POD Go
 ```
 
-MIDI uses ALSA through `amidi`, so `alsa-utils` must be installed
+The app does not need MIDI. Only the MIDI helpers (`openpodgo.midi`) use `amidi`
 (`sudo apt install alsa-utils`).
 
 **macOS** — install libusb if it is not already available: 
@@ -104,8 +103,7 @@ MIDI uses ALSA through `amidi`, so `alsa-utils` must be installed
 brew install libusb
 ```
 
-No udev rules or MIDI setup: the pedal appears automatically as a CoreMIDI
-device and is driven through CoreMIDI directly. macOS grants a USB device to a
+No udev rules or MIDI setup. macOS grants a USB device to a
 single process, so close POD Go Edit (or any DAW using the pedal) before
 connecting. If you have an Apple Silicon Mac, an old Homebrew path is handled
 automatically — openpodgo picks the libusb build that actually loads.
@@ -153,7 +151,7 @@ python -m pytest                       # offline test suite (no pedal needed)
 
 The suite runs entirely offline against small, sanitized fixtures under
 `tests/fixtures/`. In a fresh clone (no proprietary resources present) it runs
-**364 tests**; a further 28 are skipped because they need the official POD Go
+more than 400 tests; a few are skipped because they need the official POD Go
 Edit resources or your own USB captures locally.
 
 RE / hardware tools live in `tools/` (they talk to a real pedal — close the app
@@ -179,7 +177,7 @@ python tools/capture.py --label "..."  # labeled capture for RE
 Issues and pull requests are welcome. The project is documented **in English**;
 the reverse-engineering knowledge lives in `docs/`. If you own a POD Go, the
 most valuable contributions are captures/validation against firmware versions
-other than v2.01. Please don't commit proprietary Line 6 assets or personal
+other than v2.50. Please don't commit proprietary Line 6 assets or personal
 device backups.
 
 ## Acknowledgements
