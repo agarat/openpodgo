@@ -233,6 +233,12 @@ class PresetEditor:
             raise ValueError(f"slot {slot} is empty")
         return _entry_params_node(entry)
 
+    def param_ref(self, slot: int, idx: int) -> tuple[int, bool]:
+        """On-wire (index, extra) of a parameter: the extra ones (the
+        non-snapshottable tail, such as @trails) are numbered from 0 again."""
+        first_extra = self.params_node(slot)[l6helix.PARAMS_SNAPSHOTTABLE]
+        return (idx - first_extra, True) if idx >= first_extra else (idx, False)
+
     # --- mutations ---
 
     def set_param(self, slot: int, idx: int, value) -> None:

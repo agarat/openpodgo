@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QStatusBar,
 )
 
-from .. import platform_support
+from .. import l6helix, platform_support
 from ..device import PodGo
 from ..editor import PresetEditor, UnknownModelError
 from ..midi import MidiError, MidiOut
@@ -650,8 +650,7 @@ class MainWindow(QMainWindow):
 
         Used before saving (a save stores the PEDAL's edit buffer) and by the
         import flow. Each value keeps the type the editor stores, which is the
-        one the pedal accepts; bools are skipped (op 30 rejects them, see
-        `device.set_param`). Does not include bypass or model. Does not abort on
+        one the pedal accepts. Does not include bypass or model. Does not abort on
         individual failures: it logs and continues. Returns True (best-effort).
         """
         log.info("Sending the editor's parameters to the pedal…")
@@ -666,9 +665,8 @@ class MainWindow(QMainWindow):
             except ValueError:
                 continue
             for i, val in enumerate(block.params):
-                if isinstance(val, bool):
-                    continue  # not writable through op 30
-                if device.set_param(block_index=blk_idx, param_idx=i, value=val):
+                param_idx, extra = editor.param_ref(slot, i)
+                if device.set_param(blk_idx, param_idx, val, extra=extra):
                     ok_count += 1
                 else:
                     log.warning("set_param failed (continuing): slot=%d idx=%d", slot, i)
@@ -776,7 +774,8 @@ class MainWindow(QMainWindow):
         log.info("Pedal event: %s %s", kind, data)
         if kind == "set_param":
             self._on_param_from_device(
-                data.get("block"), data.get("param"), data.get("value")
+                data.get("block"), data.get("param"), data.get("value"),
+                data.get("extra", False),
             )
         elif kind == "bypass_state":
             self._on_bypass_state_from_device(
@@ -818,16 +817,22 @@ class MainWindow(QMainWindow):
             if value is not None:
                 self.editor_view.toolbar.set_tempo(value)
 
-    def _on_param_from_device(self, raw_block, param, value) -> None:
+    def _on_param_from_device(self, raw_block, param, value, extra=False) -> None:
         ed = self.editor_view.editor
         if ed is None or raw_block is None or param is None or value is None:
             return
+        if self.editor_view.inspector.edit.is_own_echo(raw_block, param, extra, value):
+            return  # may be older than what the slider shows now
         slot = ed.slot_from_block_index(raw_block)
         if slot is None:
             return
         chain = ed.preset.chain
         block = chain[slot] if slot < len(chain) else None
-        if block is None or not 0 <= param < len(block.params):
+        if block is None:
+            return
+        if extra:
+            param += ed.params_node(slot)[l6helix.PARAMS_SNAPSHOTTABLE]
+        if not 0 <= param < len(block.params):
             return
         # The echo of our OWN write arrives here too: the value is already what
         # the editor shows, and applying it would open an undo step with no

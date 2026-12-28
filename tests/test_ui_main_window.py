@@ -3,6 +3,7 @@ right; without a pedal there is no error modal (offline state + Reconnect)."""
 
 import os
 import time
+from collections import deque
 import types
 
 import pytest
@@ -415,3 +416,21 @@ def test_export_zip_write_error_is_not_a_disconnection(app, monkeypatch):
     assert warnings and "Could not write the file" in warnings[0]
     assert win.librarian.list.count() == 1  # not switched to offline
     win.device = main_window.PodGo()
+
+
+def test_late_echo_does_not_move_the_slider_and_extras_map_to_the_tail(app):
+    win = _window(app)
+    ed = _load_preset(win)
+    slot = next(i for i, b in enumerate(ed.preset.chain) if b and b.model_id == 366)
+    blk = ed.block_index(slot)
+    ed.set_param(slot, 0, 0.75)
+    win.editor_view.inspector.edit._sent[(blk, 0, False)] = deque([0.5, 0.75])
+    win._on_param_from_device(blk, 0, 0.5)
+    assert ed.preset.chain[slot].params[0] == 0.75  # ours, but older
+    win._on_param_from_device(blk, 0, 0.5)
+    assert ed.preset.chain[slot].params[0] == 0.5  # a real change on the pedal
+
+    node = ed.params_node(slot)
+    node[l6helix.PARAMS_SNAPSHOTTABLE] = len(node[l6helix.PARAMS_VALUES]) - 1
+    win._on_param_from_device(blk, 0, 0.25, extra=True)
+    assert ed.preset.chain[slot].params[-1] == 0.25

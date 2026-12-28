@@ -538,3 +538,30 @@ def test_write_gives_up_after_three_refusals():
     assert len(t.sent) == 3
     cursors = {pkt[12:16] for pkt in t.sent}
     assert len(cursors) == 1                       # always the same cursor
+
+
+def test_handshake_recovers_when_the_pedal_answers_the_priming_magic(monkeypatch):
+    """After a write with the event channel open the pedal answers the priming
+    magic and drops the real one: priming on every retry never recovered."""
+    from openpodgo import session as session_mod
+    from openpodgo.usb_transport import TransportError
+
+    monkeypatch.setattr(session_mod.time, "sleep", lambda _s: None)
+
+    class Pedal(MockTransport):
+        magics = 0
+
+        def write(self, *_args, **_kwargs):
+            self.magics += 1  # answered: the next magic is dropped
+
+        def request(self, pkt, *args, **kwargs):
+            if pkt == packets.HANDSHAKE_SEQUENCE[0]:
+                if self.magics:
+                    self.magics = 0
+                    raise TransportError("timeout")
+            return b"\x00" * 16
+
+    s = session_mod.Session(Pedal())
+    s._handshaken = True
+    s.handshake()
+    assert s.is_open

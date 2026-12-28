@@ -124,6 +124,7 @@ def parse_notification(raw: bytes) -> dict | None:
         return {"type": "set_param", "data": {
             "block": inner.get(98),
             "param": _param_index(inner),
+            "extra": inner.get(29) is False,
             "value": inner.get(119),
         }}
     if opcode == OP_BYPASS:

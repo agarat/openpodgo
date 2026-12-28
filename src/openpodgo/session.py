@@ -107,7 +107,10 @@ class Session:
                 # channel's response arriving meanwhile must not be consumed.
                 with self.transport.lock:
                     self.transport.drain()
-                    if self._handshaken:
+                    # Every other attempt: if the pedal DID answer the priming
+                    # magic (it does after a write with the event channel open),
+                    # it drops the real one, and priming again would repeat that.
+                    if self._handshaken and attempt % 2 == 0:
                         self._prime()
                     for pkt in packets.HANDSHAKE_SEQUENCE:
                         self.transport.request(

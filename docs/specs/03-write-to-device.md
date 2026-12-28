@@ -64,9 +64,9 @@ write is applied or silently discarded — each one bit us in the UI:
    104: {111: -3}` for `119: 8.0`; a float parameter (`Distance`) is the exact
    opposite. So the editor keeps the on-wire type (`PresetEditor.set_param`)
    and the UI passes that value through instead of `float(value)`.
-2. **Bool parameters are not writable through op 30.** `true`/`false`, `1`/`0`
-   and `1.0`/`0.0` all answer 255. They stay in-memory/exported (`.pgp`) only;
-   the UI skips them instead of reporting a failure.
+2. **Non-snapshottable parameters (`@trails`) are a second group.** They need
+   `29: False` and an index counted from 0 again. Bools travel as `true`/`false`.
+   Verified live by reading the edit buffer back.
 3. **The response is the framed echo, and it echoes the command's tx id
    (`k102`).** It arrives in ~2 ms; the 16 B acks arrive 100–250 ms later and
    carry no status. Draining until timeout cost ~420 ms per write (a 50-param

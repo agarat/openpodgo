@@ -335,7 +335,9 @@ class PodGo:
                 ws = self._write_session  # type: ignore[assignment]
         return False
 
-    def set_param(self, block_index: int, param_idx: int, value) -> bool:
+    def set_param(
+        self, block_index: int, param_idx: int, value, extra: bool = False
+    ) -> bool:
         """Set a parameter of the active preset's edit buffer.
 
         block_index is the on-wire index (k101.98) = RAW index in DSP_CHAIN
@@ -348,17 +350,17 @@ class PodGo:
         decodes to): the pedal rejects a type mismatch with ``103: 255,
         104: {111: -3}`` and does not apply anything. Verified live: an int
         parameter (cab ``Mic``) only accepts ints (`8` applies, `8.0` is
-        rejected) and a float one (``Distance``) only accepts floats. Bool
-        parameters answer 255 to every encoding tried (``true``/``false``,
-        ``1``/``0``, ``1.0``/``0.0``), i.e. they are NOT writable through op 30:
-        callers skip them. See `editor.PresetEditor.set_param`, which preserves
+        rejected) and a float one (``Distance``) only accepts floats. Bools
+        travel as bools. The non-snapshottable parameters (``@trails``) are a
+        second group, numbered from 0 again and selected by `extra` (key 29 =
+        False): see `editor.PresetEditor.param_ref`. See `editor.PresetEditor.set_param`, which preserves
         the type in memory, so its value can be passed straight through.
 
         A refusal is retried with the cursor rewound (see `_write_command`).
         """
         ok = self._write_command(
             lambda: {102: _write_tx_id(), 100: 30,
-                     101: {98: block_index, 29: True, 26: 0, 28: param_idx,
+                     101: {98: block_index, 29: not extra, 26: 0, 28: param_idx,
                            119: value}},
             f"set_param(blk={block_index}, idx={param_idx}, val={value!r})",
         )

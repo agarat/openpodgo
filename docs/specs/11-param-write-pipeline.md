@@ -14,9 +14,9 @@ saving the preset". Nothing visible happened: no error, no status message.
    `103: 255, 104: {111: -3}`) a type that does not match the parameter it
    stores: an int parameter (e.g. cab `Mic`) refuses `8.0` and accepts `8`, a
    float parameter does the opposite. Every *labeled discrete* knob (a combo in
-   the UI) therefore never reached the pedal. Bool parameters (`@trails`, the
-   volume-pedal taper…) answer 255 to every encoding tried, so they are simply
-   not writable through op 30.
+   the UI) therefore never reached the pedal. Bool parameters travel as
+   bools, and the non-snapshottable ones (`@trails`) are a second group: key 29
+   = False and the index counted from 0 again.
 2. **Writes only happened on `sliderReleased`.** Wheel, arrow keys, typed
    values in the spinbox and keyboard-driven changes updated the editor but
    never the pedal, and there was no feedback when a write was refused.
@@ -37,7 +37,6 @@ edit buffer, so any value that never reached it was saved as the old value.
 - A rebuild of the panel (`clear()`) flushes what is pending; loading another
   preset (`EditorView.set_preset`) cancels it: those values belong to the
   previous preset and the pedal has already switched to the new one.
-- Bools are skipped (see above) and stay in memory/`.pgp` only.
 
 ### Type-preserving writes
 
@@ -45,7 +44,7 @@ edit buffer, so any value that never reached it was saved as the old value.
   (a float arriving for an int parameter is rounded).
 - `device.set_param(value)` forwards the value untouched (its docstring spells
   out the type rule) and no longer coerces to `float`.
-- `MainWindow._flush_editor_params` does the same and skips bools.
+- `MainWindow._flush_editor_params` does the same.
 
 ### The pedal's echo is not the source of truth for the index
 
@@ -86,7 +85,7 @@ shows — a lost or coalesced write can never be persisted as a stale value.
 ## Tests
 
 - `tests/test_ui_inspector.py`: coalescing + typing (`writes are coalesced and
-  typed`), int params travel as int, bools are skipped, rejections are reported.
+  typed`), int params travel as int, bools as bool, rejections are reported.
 - `tests/test_editor.py`: int/bool type preservation, IO params keep their type.
 - `tests/test_integration_write.py`: `set_param` keeps `k119` typed; the drain
   stops at its own echo, skips a stale echo, and falls back to a full drain when

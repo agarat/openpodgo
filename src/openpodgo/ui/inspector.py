@@ -12,6 +12,8 @@ it, a stack with:
 from __future__ import annotations
 
 import logging
+import struct
+from collections import deque
 from functools import lru_cache
 
 log = logging.getLogger(__name__)
@@ -277,6 +279,11 @@ class ParamRow:
             self._set_silent(float(value))
 
 
+def _f32(value) -> float:
+    """`value` as the pedal stores and echoes it (float32)."""
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
 class EditPanel(QWidget):
     """Parameter grid of the block, in its category color.
 
@@ -302,8 +309,11 @@ class EditPanel(QWidget):
         self.rows: list[ParamRow] = []
         #: PodGo used for writes; refreshed on every rebuild (None = offline).
         self._device = None
-        #: (raw block index, param idx) → (value, label) waiting for the pedal.
-        self._pending: dict[tuple[int, int], tuple[float, str]] = {}
+        #: (raw block index, on-wire param idx, extra) → (value, label) waiting
+        #: for the pedal.
+        self._pending: dict[tuple[int, int, bool], tuple[float, str]] = {}
+        #: Values sent per parameter, to recognize the pedal's echo of each.
+        self._sent: dict[tuple[int, int, bool], deque] = {}
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(self.WRITE_INTERVAL_MS)
@@ -326,8 +336,10 @@ class EditPanel(QWidget):
             def changed(v, i=idx, label=pname):
                 editor.set_param(slot, i, v)
                 on_modified()
+                param_idx, extra = editor.param_ref(slot, i)
                 self._queue_write(
-                    block_index, i, editor.preset.chain[slot].params[i], label
+                    block_index, param_idx, editor.preset.chain[slot].params[i],
+                    label, extra,
                 )
 
             row = ParamRow(pname.lstrip("@"), value, spec, changed)
@@ -388,19 +400,15 @@ class EditPanel(QWidget):
     # --- pedal writes ---
 
     def _queue_write(self, block_index: int | None, param_idx: int, value,
-                     label: str) -> None:
+                     label: str, extra: bool = False) -> None:
         """Queue a parameter value for the pedal, coalescing repeated edits.
 
         `value` is the editor's typed value: the pedal rejects a write whose
-        MessagePack type does not match (see `device.set_param`). Bools are not
-        writable through op 30 at all, so they are kept in memory only.
+        MessagePack type does not match (see `device.set_param`).
         """
         if self._device is None or block_index is None:
             return
-        if isinstance(value, bool):
-            log.debug("%s is a bool: not writable via op 30, kept in memory", label)
-            return
-        self._pending[(block_index, param_idx)] = (value, label)
+        self._pending[(block_index, param_idx, extra)] = (value, label)
         if not self._timer.isActive():
             self._timer.start()
 
@@ -413,11 +421,11 @@ class EditPanel(QWidget):
         device = self._device
         if device is None:
             return
-        for (block_index, param_idx), (value, label) in pending.items():
+        for key, (value, label) in pending.items():
+            block_index, param_idx, extra = key
+            self._sent.setdefault(key, deque(maxlen=64)).append(_f32(value))
             try:
-                ok = device.set_param(
-                    block_index=block_index, param_idx=param_idx, value=value
-                )
+                ok = device.set_param(block_index, param_idx, value, extra=extra)
             except Exception as exc:  # noqa: BLE001 — never break the UI thread
                 log.warning("set_param(%s) failed: %s", label, exc)
                 self.write_failed.emit(f"could not write {label}: {exc}")
@@ -429,6 +437,15 @@ class EditPanel(QWidget):
                 log.warning("pedal rejected %s = %r (blk=%d idx=%d)",
                             label, value, block_index, param_idx)
                 self.write_failed.emit(f"the pedal rejected {label} = {value!r}")
+
+    def is_own_echo(self, block_index: int, param_idx: int, extra: bool, value) -> bool:
+        """True if a pedal event only repeats a value this panel wrote (once each)."""
+        sent = self._sent.get((block_index, param_idx, extra), ())
+        if _f32(value) not in sent:
+            return False
+        while sent.popleft() != _f32(value):
+            pass
+        return True
 
     def cancel_pending_writes(self) -> None:
         """Drop queued writes (e.g. another preset is being loaded)."""

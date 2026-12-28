@@ -2,6 +2,7 @@
 sliders and embedded Model Select (replaces the modal dialog)."""
 
 import os
+import struct
 from pathlib import Path
 
 import pytest
@@ -353,10 +354,12 @@ class FakeDevice:
 
     def __init__(self, accept: bool = True) -> None:
         self.writes: list[tuple[int, int, object]] = []
+        self.extras: list[bool] = []
         self.accept = accept
 
-    def set_param(self, block_index: int, param_idx: int, value) -> bool:
+    def set_param(self, block_index, param_idx, value, extra=False) -> bool:
         self.writes.append((block_index, param_idx, value))
+        self.extras.append(extra)
         return self.accept
 
 
@@ -402,8 +405,8 @@ def test_edit_panel_sends_int_params_as_int(app):
     assert isinstance(value, int) and not isinstance(value, bool)
 
 
-def test_edit_panel_skips_bool_params(app):
-    """Bools are not writable via op 30: they stay in memory, no error spam."""
+def test_edit_panel_writes_bools_and_extra_params(app):
+    """Bools travel as bools; @trails is numbered in the second group."""
     ed = _editor()
     slot = _slot_of(ed, 224)  # VolPan: [Pedal, VolumeTaper(bool)]
     device = FakeDevice()
@@ -411,8 +414,30 @@ def test_edit_panel_skips_bool_params(app):
     panel.show_block(ed, slot, lambda: None, device)
     panel.edit.rows[1].combo.setCurrentIndex(1)
     panel.edit.flush_writes()
-    assert device.writes == []
-    assert ed.preset.chain[slot].params[1] is True
+    assert device.writes == [(ed.block_index(slot), 1, True)]
+    assert device.writes[0][2] is True and device.extras == [False]
+
+    ed.params_node(slot)[l6helix.PARAMS_SNAPSHOTTABLE] = 1  # now it is an extra
+    panel.show_block(ed, slot, lambda: None, device)
+    panel.edit.rows[1].combo.setCurrentIndex(0)
+    panel.edit.flush_writes()
+    assert device.writes[-1] == (ed.block_index(slot), 0, False)
+    assert device.extras[-1] is True
+
+
+def test_own_echo_is_recognized_once_and_as_float32(app):
+    ed = _editor()
+    slot = _slot_of(ed, 366)
+    panel = InspectorPanel()
+    panel.show_block(ed, slot, lambda: None, FakeDevice())
+    edit, blk = panel.edit, ed.block_index(slot)
+    for pos in (100, 200):
+        edit.rows[0].widget.setValue(pos)
+        edit.flush_writes()
+    old = struct.unpack("f", struct.pack("f", 0.1))[0]  # late echo of the first
+    assert edit.is_own_echo(blk, 0, False, old)
+    assert not edit.is_own_echo(blk, 0, False, old)  # a knob going back there
+    assert not edit.is_own_echo(blk, 0, True, 0.2)
 
 
 def test_edit_panel_reports_rejected_values(app):

@@ -128,8 +128,8 @@ Verified live rules that decide whether a write is applied (all bit us — see
   parameter rejects `8.0` (`103: 255, 104: {111: -3}`) and a float one rejects
   `1`. Never `float(value)` a value on its way to the pedal: the editor keeps
   the type (`PresetEditor.set_param`) and the UI forwards it.
-- **Bool parameters are not writable via op 30** (255 for `true/false`,
-  `1/0`, `1.0/0.0`): keep them in memory/`.pgp` and skip them when writing.
+- **Non-snapshottable parameters (`@trails`) are a second group in op 30**:
+  `29: False` and `28` counted from 0 again (`PresetEditor.param_ref`).
 - **The status arrives first**: the framed echo (echoes our tx id `k102`) comes
   in ~2 ms; the 16 B acks 100–250 ms later and carry no status. `send_write`
   stops at its own echo (~20 ms/write) instead of draining to a timeout.
