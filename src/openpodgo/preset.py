@@ -342,10 +342,17 @@ def save_pgp(data: dict, path: str | Path) -> None:
 
 def save_presets_zip(presets: list[tuple[str, str, dict]], path: str | Path) -> None:
     """Writes (slot text, name, .pgp dict) entries to a .zip, one .pgp per preset."""
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for slot_text, name, pgp in presets:
-            safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip()
-            zf.writestr(
-                f"{slot_text} {safe}.pgp",
-                json.dumps(pgp, indent=2, ensure_ascii=False),
-            )
+    # Written aside and renamed: a full disk must not leave a truncated .zip
+    # nor destroy the previous one.
+    part = Path(f"{path}.part")
+    try:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as zf:
+            for slot_text, name, pgp in presets:
+                safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip()
+                zf.writestr(
+                    f"{slot_text} {safe}.pgp",
+                    json.dumps(pgp, indent=2, ensure_ascii=False),
+                )
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)

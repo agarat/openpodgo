@@ -2,6 +2,7 @@
 right; without a pedal there is no error modal (offline state + Reconnect)."""
 
 import os
+import time
 import types
 
 import pytest
@@ -298,3 +299,45 @@ def test_save_presets_zip_names_and_content(tmp_path):
     with zipfile.ZipFile(path) as zf:
         assert zf.namelist() == ["01A A_B_ ñ.pgp", "01B A_B_ ñ.pgp"]
         assert json.loads(zf.read("01A A_B_ ñ.pgp")) == {"k": "ñ"}
+
+
+def test_save_presets_zip_failure_keeps_the_previous_file(tmp_path, monkeypatch):
+    import zipfile
+    from openpodgo.preset import save_presets_zip
+    path = tmp_path / "x.zip"
+    path.write_bytes(b"previous")
+
+    def disk_full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", disk_full)
+    with pytest.raises(OSError):
+        save_presets_zip([("01A", "x", {})], path)
+    assert path.read_bytes() == b"previous"
+    assert [p.name for p in tmp_path.iterdir()] == ["x.zip"]
+
+
+def test_export_zip_write_error_is_not_a_disconnection(app, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from openpodgo.ui import main_window
+    monkeypatch.setattr(main_window, "RECALL_SETTLE_S", 0)
+    win = _window(app)
+    win.device = win.midi = _FakePedal()
+    win.setlists = ["User"]
+    win.librarian.set_setlists(["User"], 0)
+    win.librarian.list.addItem("01A")
+    monkeypatch.setattr(win, "_open_editor", lambda: None)
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *a, **k: ("/nonexistent/x.zip", "")
+    )
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
+    win._export_setlist_zip()
+    for _ in range(500):
+        app.processEvents()
+        if warnings and not win._workers:
+            break
+        time.sleep(0.01)
+    assert warnings and "Could not write the file" in warnings[0]
+    assert win.librarian.list.count() == 1  # not switched to offline
+    win.device = main_window.PodGo()
