@@ -25,8 +25,8 @@ QListWidget#presetList {{
     padding: 2px; font-size: {base}px;
 }}
 QListWidget#presetList::item {{ padding: 4px 8px; border-radius: 3px; }}
-QListWidget#presetList::item:selected {{ background: #3a3f47; color: #ffffff; }}
 QListWidget#presetList::item:hover {{ background: #26292e; }}
+QListWidget#presetList::item:selected {{ background: #0078d4; color: #ffffff; }}
 QListWidget {{ background: #1d1f23; border: none; }}
 QPushButton {{
     background: #2a2d31; border: 1px solid #383c42; border-radius: 5px;
@@ -37,6 +37,14 @@ QPushButton:disabled {{ color: #6b7078; }}
 QToolButton {{ border: none; padding: 2px; }}
 QToolButton:hover {{ background: #2a2d31; border-radius: 4px; }}
 QToolButton:disabled {{ color: #5a5f66; }}
+QToolButton#setlistTab {{
+    background: #1a2332; color: #bcd5f5; border: 1px solid #293f5c;
+    border-radius: 5px; padding: 6px 16px;
+}}
+QToolButton#setlistTab:hover {{ background: #223249; color: #ffffff; }}
+QToolButton#setlistTab:checked {{
+    background: #0078d4; color: #ffffff; border-color: #4da3ff; font-weight: 600;
+}}
 QDoubleSpinBox {{
     background: #232529; border: 1px solid #383c42; border-radius: 4px;
     padding: 1px 2px; color: #ffffff;
