@@ -225,3 +225,23 @@ def test_eco_de_dos_chain_writes_seguidos_no_dispara_reread(app):
     assert win._suppress_chain_echo == 0
     assert win._chain_reread_pending is False
     assert not win._chain_reread_timer.isActive()
+
+
+def test_quit_shortcut_is_bound_once(app):
+    # Qt fires neither action when two shortcuts in a window share a key.
+    from PySide6.QtGui import QAction, QKeySequence, QShortcut
+    win = _window(app)
+    quit_key = QKeySequence("Ctrl+Q")
+    bound = [a for a in win.findChildren(QAction) if quit_key in a.shortcuts()]
+    bound += [s for s in win.findChildren(QShortcut) if s.key() == quit_key]
+    assert len(bound) == 1
+
+
+def test_font_scale_env(app, monkeypatch):
+    from openpodgo.ui.theme import apply_dark_theme
+    for value, size in (("2", "26px"), ("bogus", "13px")):
+        monkeypatch.setenv("PODGO_FONT_SCALE", value)
+        apply_dark_theme(app)
+        assert f"color: #e6e6e6; font-size: {size}" in app.styleSheet()
+    monkeypatch.delenv("PODGO_FONT_SCALE")
+    apply_dark_theme(app)

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
+
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication
 
 from . import assets
 from .palette import BACKGROUND
 
-import os
 
 def make_qss(scale: float = 1.0) -> str:
     base = max(10, round(13 * scale))
