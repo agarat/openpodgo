@@ -97,6 +97,7 @@ class LibrarianPanel(QWidget):
         self.folder_buttons = []
         for i, name in enumerate(names):
             btn = QToolButton()
+            btn.setObjectName("setlistTab")
             btn.setText(name)
             btn.setCheckable(True)
             btn.setChecked(i == current)
