@@ -33,7 +33,7 @@ class LibrarianPanel(QWidget):
     """Setlist folders on top, presets below; pure signals outward."""
 
     setlist_changed = Signal(int)
-    preset_activated = Signal(int)  # position in the setlist (= MIDI PC)
+    preset_activated = Signal(int)  # position in the setlist
     import_requested = Signal(int)  # target slot to import into
     refresh_requested = Signal()
     reconnect_requested = Signal()
@@ -100,7 +100,6 @@ class LibrarianPanel(QWidget):
             btn.setObjectName("setlistTab")
             btn.setText(name)
             btn.setCheckable(True)
-            btn.setChecked(i == current)
             image = _FOLDER_IMAGES.get(name.lower())
             pm = assets.ui_image(image) if image else None
             if pm is not None:
@@ -111,11 +110,15 @@ class LibrarianPanel(QWidget):
             self.folder_buttons.append(btn)
             self._folders.addWidget(btn)
         self._folders.addStretch(1)
+        self.check_folder(current)
 
     def _folder_clicked(self, n: int) -> None:
+        self.check_folder(n)
+        self.setlist_changed.emit(n)
+
+    def check_folder(self, n: int) -> None:
         for i, btn in enumerate(self.folder_buttons):
             btn.setChecked(i == n)
-        self.setlist_changed.emit(n)
 
     # --- presets ---
 
@@ -135,9 +138,16 @@ class LibrarianPanel(QWidget):
         prefix = LOADED_PREFIX if loaded else ""
         return f"{prefix}{bank:02d}{letter}  {name}"
 
+    def names(self) -> list[str]:
+        return [self.list.item(i).data(Qt.UserRole + 1)
+                for i in range(self.list.count())]
+
+    def rename(self, position: int, name: str) -> None:
+        self.list.item(position).setData(Qt.UserRole + 1, name)
+
     @property
     def loaded(self) -> int | None:
-        """Position of the preset loaded on the pedal (None if unknown)."""
+        """Row of the preset loaded on the pedal (None if not in this list)."""
         return self._loaded
 
     def set_loaded(self, position: int | None) -> None:

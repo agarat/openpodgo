@@ -3,15 +3,14 @@ Librarian (setlists + presets) on the left and the active-preset editor
 (Signal Flow + Inspector) on the right.
 
 Every USB operation runs in a Worker (one job at a time, by design of the
-vendor protocol); recalling a preset verifies against active_state() that the
-pedal actually changed before re-reading the active preset.
+vendor protocol). The single writes that take a few ms (a parameter, a bypass, a
+model, the block focus) are sent directly.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
-import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
@@ -29,20 +28,15 @@ from PySide6.QtWidgets import (
 from .. import l6helix, platform_support
 from ..device import PodGo
 from ..editor import PresetEditor, UnknownModelError
-from ..midi import MidiError, MidiOut
 from ..notifications import NotificationReader
 from ..preset import save_presets_zip
+from ..session import SessionError
+from ..usb_transport import DeviceGoneError, TransportError
 from .editor import EditorView
 from .librarian import LibrarianPanel
 from .theme import apply_dark_theme
 
 log = logging.getLogger(__name__)
-
-#: Wait after the MIDI recall before reading the active preset (the pedal takes
-#: a moment to load it; there is slot verification + retry below).
-RECALL_SETTLE_S = 0.3
-RECALL_RETRIES = 4
-
 
 class Worker(QThread):
     """Runs a function (that touches USB) off the UI thread."""
@@ -70,19 +64,19 @@ class MainWindow(QMainWindow):
         self.resize(1280, 720)
 
         self.device = PodGo()
-        self.midi: MidiOut | None = None
+        #: (setlist, slot) of the preset loaded on the pedal: where Save writes.
+        self._loaded: tuple[int, int] | None = None
+        #: Setlist shown in the Librarian; may not be that of the loaded preset.
+        self._setlist = 0
+        #: A write was refused or lost, so the pedal does not hold what the
+        #: editor shows: Save has to send the whole preset first.
+        self._out_of_sync = False
         self.setlists: list[str] = []
         self._info = ""
         self._workers: set[Worker] = set()  # live refs until finished
         self._notification_reader: NotificationReader | None = None
-        #: After a reorder initiated by US, the pedal echoes chain_changed.
-        #: We already have the correct state in memory, so we drop that echo
-        #: instead of re-reading the whole preset (which costs ~5 s of handshakes).
-        #: A counter, not a flag: queued chain writes can run back-to-back
-        #: before the reader sees their echoes (one echo per write).
-        self._suppress_chain_echo = 0
-        #: The next re-read comes from a reorder ON the pedal: we must preserve
-        #: selection + ● (#2/#4) instead of resetting them.
+        #: The next re-read is of the SAME preset (reorder, assignment or
+        #: snapshot change): it must preserve selection + ● (#2/#4).
         self._chain_reread_pending = False
         #: Target slot of the reorder (key 76 of the notification), to select
         #: the moved block after the re-read. None if unknown.
@@ -120,9 +114,10 @@ class MainWindow(QMainWindow):
 
         self.editor_view = EditorView()
         self.editor_view.setEnabled(False)  # until a preset is loaded
-        self.editor_view.reread_requested.connect(self._open_editor)
+        self.editor_view.reread_requested.connect(self._reread)
         self.editor_view.save_requested.connect(self._save_to_pedal)
-        self.editor_view.bypass_midi_sent.connect(self._on_bypass_midi)
+        self.editor_view.bypass_changed.connect(self._write_bypass)
+        self.editor_view.model_changed.connect(self._write_model)
         self.editor_view.snapshot_selected.connect(self._on_snapshot)
         self.editor_view.chain_write_requested.connect(self._write_chain_to_pedal)
         self.editor_view.write_failed.connect(self._on_write_failed)
@@ -170,15 +165,12 @@ class MainWindow(QMainWindow):
         if self._workers:
             return
         self.statusBar().showMessage("Connecting to the POD Go and reading presets…")
-        try:
-            self.midi = MidiOut()
-        except MidiError as exc:
-            self.midi = None
-            log.warning("MIDI not available: %s", exc)
+        self._stop_notification_reader()
 
         # Connection + setlists + presets + active preset in ONE job, to avoid
         # overlapping two threads on the same USB device.
         def job():
+            self.device.disconnect()  # a previous connection, if any
             info = self.device.connect()
             self.device.write_connect()
             # Setlists + presets of the current setlist in ONE handshake (each
@@ -195,34 +187,26 @@ class MainWindow(QMainWindow):
                 )
             )
             pre = self.device.active_preset()
-            # Does the pedal report the active preset as edited? Computed in the
-            # worker thread (USB does not run on the UI thread). Today it always
-            # returns False: it is gated pending confirmation of the obj-14
-            # checksum formula against a real pedal (spec 06), so this is a
-            # latent seam that turns itself on once the gate opens.
-            edited = self.device.active_preset_is_edited()
             # The event channel is opened last, right before starting the
             # reader, to minimize the un-polled window (best-effort).
             try:
                 self.device.open_event_channel()
             except Exception as exc:  # noqa: BLE001 — live sync is best-effort
                 log.warning("Could not open the event channel (live sync off): %s", exc)
-            return info, setlists, current, presets, state, pre, edited
+            return info, setlists, current, presets, state, pre
 
-        self._run(job, self._on_connected)
+        self._run(job, self._on_connected, self._on_failed)
 
     def _on_connected(self, result) -> None:
-        info, setlists, current, presets, state, pre, edited = result
+        info, setlists, current, presets, state, pre = result
         self._info = info
         self.setlists = setlists
+        self._setlist = current
         self.librarian.set_offline(False)
         self.librarian.set_setlists(setlists, current)
         self.librarian.set_presets(presets)
-        if state.setlist == current:
-            self.librarian.set_loaded(state.slot)
-        self._show_preset(state, pre, edited)
+        self._show_preset(state, pre)
         self._status(f"{len(presets)} presets")
-        self._sync_pedal_setlist(current)
         self._start_notification_reader()
 
     def _start_notification_reader(self) -> None:
@@ -234,10 +218,31 @@ class MainWindow(QMainWindow):
             return
         reader = NotificationReader(self.device.poll_event)
         reader.event.connect(self._on_device_event)
+        reader.lost.connect(self._on_pedal_lost)
         self._notification_reader = reader
         reader.resume()
         reader.start()
         log.info("NotificationReader started (live sync active)")
+
+    def _stop_notification_reader(self) -> None:
+        if self._notification_reader is not None:
+            self._notification_reader.stop()
+            self._notification_reader.wait(1000)
+            self._notification_reader = None
+
+    def _on_pedal_lost(self) -> None:
+        self._stop_notification_reader()
+        self._on_failed("the pedal was disconnected")
+
+    def _on_operation_failed(self, msg: str) -> None:
+        """One operation failed; the pedal is still there as far as we know
+        (the notification reader reports it when it is not)."""
+        log.warning("Pedal operation failed: %s", msg)
+        self.librarian.check_folder(self._setlist)
+        if self._notification_reader is None:
+            self._on_failed(msg)
+        else:
+            self.statusBar().showMessage(f"Could not complete it — {msg}. Try again.")
 
     def _on_failed(self, msg: str) -> None:
         # No modal (the app must be usable without a pedal): offline state in the
@@ -251,6 +256,7 @@ class MainWindow(QMainWindow):
     def _on_write_failed(self, msg: str) -> None:
         """A parameter written from the editor was not accepted by the pedal."""
         log.warning("Write to the pedal failed: %s", msg)
+        self._out_of_sync = True
         self.statusBar().showMessage(f"Not written to the pedal — {msg}")
 
     def _on_block_selected(self, selection) -> None:
@@ -299,20 +305,17 @@ class MainWindow(QMainWindow):
 
     # --- setlists/presets ---
 
-    @property
-    def current_setlist(self) -> int:
-        for i, btn in enumerate(self.librarian.folder_buttons):
-            if btn.isChecked():
-                return i
-        return 0
-
-    def _on_setlist_changed(self, _idx: int) -> None:
-        self._load_presets(self.current_setlist, sync_pedal=True)
+    def _on_setlist_changed(self, setlist: int) -> None:
+        if self._workers:  # the list on screen is still the previous one
+            self.librarian.check_folder(self._setlist)
+            self.statusBar().showMessage("Busy with the pedal: try again")
+            return
+        self._load_presets(setlist)
 
     def _reload_presets(self) -> None:
-        self._load_presets(self.current_setlist, sync_pedal=False)
+        self._load_presets(self._setlist)
 
-    def _load_presets(self, setlist: int, sync_pedal: bool) -> None:
+    def _load_presets(self, setlist: int) -> None:
         if self._workers:
             return  # a USB operation is already in progress
         name = (
@@ -321,282 +324,248 @@ class MainWindow(QMainWindow):
             else str(setlist)
         )
         self.statusBar().showMessage(f"Reading presets from “{name}”…")
-        if sync_pedal:
-            self._sync_pedal_setlist(setlist)
-        self._run(lambda: self.device.list_presets(setlist), self._on_presets)
+        self._run(
+            lambda: self.device.list_presets(setlist),
+            lambda presets: self._on_presets(setlist, presets),
+        )
 
-    def _sync_pedal_setlist(self, setlist: int) -> None:
-        if self.midi is None:
-            return
-        try:
-            self.midi.select_setlist(setlist)
-        except (MidiError, ValueError) as exc:
-            log.warning("could not select setlist over MIDI: %s", exc)
-
-    def _on_presets(self, presets) -> None:
+    def _on_presets(self, setlist: int, presets) -> None:
+        self._setlist = setlist
+        self.librarian.check_folder(setlist)
         self.librarian.set_presets(presets)
+        self._mark_loaded()
         self._status(f"{len(presets)} presets")
+
+    def _mark_loaded(self) -> None:
+        """Mark the loaded preset in the list, if the list is of its setlist."""
+        setlist, slot = self._loaded or (None, None)
+        self.librarian.set_loaded(slot if setlist == self._setlist else None)
 
     # --- loading a preset (click / ▴▾) ---
 
-    def _activate_preset(self, position: int) -> None:
+    def _activate_preset(self, position: int, setlist: int | None = None) -> None:
         if self._workers:
-            return
-        if self.midi is None:
-            self.statusBar().showMessage(
-                "MIDI not available: cannot change the preset"
-            )
             return
         if self.editor_view.modified and not self._confirm_discard():
             return
-        # A deliberate preset change is NOT a reorder re-read: if a chain_changed
-        # burst left pending flags (e.g. its timer was deferred by a worker), we
-        # clear them so this load does not inherit keep_state nor jump to the
-        # reorder slot (#2/#4).
-        self._chain_reread_pending = False
-        self._chain_reread_to_slot = None
-        setlist = self.current_setlist
+        # A deliberate preset change is NOT a re-read of the same preset: a
+        # pending one must not make this load inherit its state (#2/#4).
+        self._cancel_reread()
+        setlist = self._setlist if setlist is None else setlist
         self.statusBar().showMessage("Loading preset on the pedal…")
+        self._run(lambda: self._load_slot(setlist, position),
+                  self._on_preset_loaded, self._on_load_failed)
 
-        def job():
-            state = self._recall_and_wait(setlist, position)
-            # A just-RECALLed preset is clean by definition (the pedal just
-            # loaded it from storage): edited=False, without paying an extra USB
-            # round-trip with active_preset_is_edited().
-            return state, self.device.active_preset(), False
+    def _load_slot(self, setlist: int, slot: int):
+        """Load a preset on the pedal and read it: (state, preset). Worker thread."""
+        for _ in range(2):
+            if not self.device.change_preset(setlist, slot):
+                raise RuntimeError("the pedal refused the preset change")
+            state = self.device.active_state()
+            if (state.setlist, state.slot) == (setlist, slot):
+                return state, self.device.active_preset()
+            # Seen live, rarely: reported as loaded, but still on the old one.
+            log.warning("the pedal is on %s, not on %s",
+                        (state.setlist, state.slot), (setlist, slot))
+        raise RuntimeError("the pedal did not load the preset")
 
-        self._run(job, self._on_preset_loaded)
+    def _on_load_failed(self, msg: str) -> None:
+        """The pedal may hold any preset now: no Save until it is read again."""
+        self._on_operation_failed(msg)
+        self._loaded = None
+        self._mark_loaded()
+        self._open_editor()
 
     def _on_preset_loaded(self, result) -> None:
-        state, pre, edited = result
-        self.librarian.set_loaded(state.slot)
-        self._show_preset(state, pre, edited)
+        self._show_preset(*result)
 
     def _step_preset(self, delta: int) -> None:
-        item_count = self.librarian.list.count()
-        if not item_count:
+        if self._loaded is None:
             return
-        current = self.librarian.loaded
-        if current is None:
-            current = 0 if delta > 0 else 1
-        self._activate_preset(max(0, min(127, current + delta)))
+        setlist, slot = self._loaded
+        if 0 <= slot + delta <= 127:
+            self._activate_preset(slot + delta, setlist)
 
     def _confirm_discard(self) -> bool:
         answer = QMessageBox.question(
             self,
-            "Unexported changes",
-            "The edited preset has in-memory changes that will be lost when "
+            "Unsaved changes",
+            "The current preset has unsaved changes that will be lost when "
             "loading another preset. Continue?",
         )
         return answer == QMessageBox.Yes
 
     # --- active-preset editor ---
 
+    def _reread(self) -> None:
+        """Re-read the SAME preset: its unsaved edits are still on the pedal."""
+        self._chain_reread_pending = True
+        self._open_editor()
+
+    def _cancel_reread(self) -> None:
+        self._chain_reread_timer.stop()
+        self._chain_reread_pending = False
+        self._chain_reread_to_slot = None
+
     def _open_editor(self) -> None:
         """Re-read the active preset from the pedal (objects 23 + 22)."""
         if self._workers:
-            # If a reorder re-read is pending, we do not lose it: it is retried
-            # when the in-flight worker is released. Without this the
-            # _chain_reread_* flags would stay armed and (wrongly) be consumed
-            # by the next unrelated load (#2/#4).
-            if self._chain_reread_pending:
-                self._chain_reread_timer.start(500)
+            # Not lost: retried when the in-flight worker is released.
+            self._chain_reread_timer.start(500)
             return
         self.statusBar().showMessage("Reading the active preset…")
+        self._run(
+            lambda: (self.device.active_state(), self.device.active_preset()),
+            self._on_preset_loaded,
+        )
 
-        def job():
-            state = self.device.active_state()
-            pre = self.device.active_preset()
-            # Edited? Computed in the worker (USB off the UI thread). Today it
-            # returns False (gated, pending live RE, spec 06). When the gate
-            # opens it will re-read objs 23/22 that the job already read: a minor
-            # redundancy to optimize later, no premature optimization.
-            edited = self.device.active_preset_is_edited()
-            return state, pre, edited
-
-        self._run(job, self._on_preset_loaded)
-
-    def _show_preset(self, state, pre, edited=False) -> None:
+    def _show_preset(self, state, pre) -> None:
         self.editor_view.setEnabled(True)
         self.editor_view.device = self.device
-        keep = self._chain_reread_pending
-        # `modified=edited` only applies with keep_state=False; the
-        # reorder-on-pedal path (keep_state=True, spec 05) preserves modified only.
+        loaded = (state.setlist, state.slot)
+        keep = self._chain_reread_pending and self._loaded in (None, loaded)
+        self._loaded = loaded
+        self._mark_loaded()
+        self._out_of_sync = False
         self.editor_view.set_preset(
             PresetEditor(pre),
             state.name,
             self._slot_text(state.slot),
             keep_state=keep,
-            modified=edited,
         )
         if keep and self._chain_reread_to_slot is not None:
             # select exactly the moved block (#4), not just preserve.
             self.editor_view.select_slot(self._chain_reread_to_slot)
-        self._chain_reread_pending = False
-        self._chain_reread_to_slot = None
+        self._cancel_reread()
         # A chain write queued against the previous editor must not dump the
         # freshly loaded preset (nobody edited it).
         self._chain_write_pending = False
-        self._status(
-            f"“{state.name}” ({self._slot_text(state.slot)}) — in-memory changes"
-        )
+        self._status(f"“{state.name}” ({self._slot_text(state.slot)})")
 
     @staticmethod
     def _slot_text(position: int) -> str:
         return f"{position // 4 + 1:02d}{'ABCD'[position % 4]}"
 
     def _on_snapshot(self, n: int) -> None:
-        if self.midi is None:
-            self.statusBar().showMessage(
-                "MIDI not available: cannot change the snapshot"
-            )
-            return
-        try:
-            self.midi.snapshot(n)
-            self.statusBar().showMessage(f"Snapshot {n + 1} activated on the pedal")
-        except (MidiError, ValueError) as exc:
-            self.statusBar().showMessage(f"MIDI error: {exc}")
-
-    def _on_bypass_midi(self, slot: int, enabled: bool) -> None:
-        """Send the MIDI CC of the footswitch that controls the slot's bypass."""
-        if self.midi is None:
-            return
+        """Change the snapshot; the pedal's event then triggers the re-read."""
         ed = self.editor_view.editor
-        if ed is None:
+        if self._workers:
+            self.editor_view.show_snapshot(ed.preset.current_snapshot)
+            self.statusBar().showMessage("Busy with the pedal: try again")
             return
-        labels = ed.bypass_assignments()
-        label = labels.get(slot)
-        if label is None or not label.startswith("FS"):
-            return
-        fs_num = int(label[2:])
+        self.editor_view.inspector.edit.flush_writes()
         try:
-            self.midi.footswitch(fs_num, on=enabled)
-            log.info("MIDI FS%d → %s (slot %d)", fs_num, "on" if enabled else "off", slot)
-        except (MidiError, ValueError) as exc:
-            log.warning("MIDI FS%d failed: %s", fs_num, exc)
+            ok = self.device.set_snapshot(n)
+        except (TransportError, SessionError, RuntimeError) as exc:
+            log.warning("set_snapshot(%d) failed: %s", n, exc)
+            ok = False
+        if not ok:
+            self.editor_view.show_snapshot(ed.preset.current_snapshot)
+            self.statusBar().showMessage("The pedal did not change the snapshot")
+        elif self._notification_reader is None:
+            self._reread()
 
     # --- import/export ---
 
-    def _import_preset_to(self, slot: int) -> None:
-        """Import .pgp to the target slot: load editor + write to pedal + activate."""
+    def _import_preset_to(self, slot: int, setlist: int | None = None) -> None:
+        """Import a .pgp over the target slot: write it to the pedal, save, load."""
         if self._workers:
             return
         if self.editor_view.modified and not self._confirm_discard():
             return
-        pgp = self.editor_view._import_dialog()
-        if pgp is None:
+        imported = self.editor_view._import_dialog()
+        if imported is None:
             return
-        self.editor_view.load_pgp(pgp)
-        setlist = self.current_setlist
-        name = self.editor_view.preset_name
-        self.statusBar().showMessage(f"Importing preset to slot {self._slot_text(slot)}…")
+        ed, name = imported
+        setlist = self._setlist if setlist is None else setlist
+        where = self._slot_text(slot)
+        if setlist < len(self.setlists):
+            where = f"{self.setlists[setlist]} {where}"
+        answer = QMessageBox.question(
+            self, "Import preset",
+            f"“{name}” will replace the preset stored in {where}. Continue?",
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._cancel_reread()
+        blob = ed.to_blob()
+        self.statusBar().showMessage(f"Importing preset to {where}…")
 
         def job():
-            device = self.device
-            ed = self.editor_view.editor
-            if ed is None:
-                return None
             # save_preset stores the pedal's edit buffer: load the preset there first.
-            if not device.write_chain_blob(ed.to_blob()):
-                return None
-            if not device.save_preset(setlist, slot, name):
-                return None
-            if self.midi is not None:
-                self.midi.recall(setlist, slot)
-                for _ in range(RECALL_RETRIES):
-                    time.sleep(RECALL_SETTLE_S)
-                    state = device.active_state()
-                    if state.slot == slot:
-                        break
-            else:
-                state = device.active_state()
-            pre = device.active_preset()
-            edited = device.active_preset_is_edited()
-            return state, pre, edited
+            if not self.device.write_chain_blob(blob):
+                raise RuntimeError("the pedal did not accept it; nothing was saved")
+            if not self.device.save_preset(setlist, slot, name):
+                raise RuntimeError("the pedal did not save it")
+            return self._load_slot(setlist, slot)
 
         def on_done(result):
-            if result is None:
-                self.statusBar().showMessage("Error importing the preset")
-                return
-            state, pre, edited = result
-            self.librarian.set_loaded(state.slot)
-            self._show_preset(state, pre, edited)
-            self._status(f"Imported to {self._slot_text(slot)} ✓")
+            if setlist == self._setlist:
+                self.librarian.rename(slot, name)
+            self._show_preset(*result)
+            self._status(f"Imported to {where} ✓")
 
-        self._run(job, on_done)
+        def on_failed(msg: str) -> None:
+            QMessageBox.warning(
+                self, "Import preset", f"Could not import the preset:\n{msg}"
+            )
+            self._on_load_failed(msg)
+
+        self._run(job, on_done, on_failed)
 
     def _import_preset(self) -> None:
         """Import .pgp from the File menu into the currently loaded slot."""
-        slot = self.librarian.loaded
-        if slot is None:
+        if self._loaded is None:
             self.statusBar().showMessage(
                 "No preset loaded: select a slot first"
             )
             return
-        self._import_preset_to(slot)
+        setlist, slot = self._loaded
+        self._import_preset_to(slot, setlist)
 
     def _export_preset(self) -> None:
         """Export .pgp from the File menu."""
         self.editor_view._export_dialog()
 
-    def _recall_and_wait(self, setlist: int, slot: int):
-        """Recall a preset and wait until the pedal reports it (worker thread)."""
-        self.midi.recall(setlist, slot)
-        state = None
-        for _ in range(RECALL_RETRIES):
-            time.sleep(RECALL_SETTLE_S)
-            state = self.device.active_state()
-            if state.slot == slot:
-                break
-        return state
+    def _read_setlist(self, setlist: int, names, cancelled) -> tuple[list, list]:
+        """Read the stored presets as .pgp: ([(slot text, name, pgp)], [skipped]).
 
-    def _read_setlist(self, setlist: int, count: int, cancelled) -> tuple[list, list]:
-        """Read `count` presets as .pgp: ([(slot text, name, pgp)], [skipped]).
-
-        A slot that cannot be read is reported, never replaced by a blank one.
+        They are read without loading them on the pedal. Empty slots are left
+        out; one that cannot be read is reported.
         """
-        home = self.device.active_state()
         presets, skipped = [], []
-        try:
-            for slot in range(count):
-                if cancelled():
-                    break
-                text = self._slot_text(slot)
-                self._export_progress.emit(slot, text)
-                state = self._recall_and_wait(setlist, slot)
-                if (state.setlist, state.slot) != (setlist, slot):
-                    skipped.append(f"{text}: the pedal did not load it")
-                    continue
-                try:
-                    pgp = PresetEditor(self.device.active_preset()).to_pgp(state.name)
-                except UnknownModelError as exc:
-                    skipped.append(f"{text} {state.name}: {exc}")
-                    continue
-                presets.append((text, state.name, pgp))
-        finally:
-            self._recall_and_wait(home.setlist, home.slot)
+        for slot, name in enumerate(names):
+            if cancelled():
+                break
+            text = self._slot_text(slot)
+            self._export_progress.emit(slot, text)
+            try:
+                pre = self.device.read_preset(setlist, slot)
+                if pre is not None:
+                    presets.append((text, name, PresetEditor(pre).to_pgp(name)))
+            except DeviceGoneError:
+                raise
+            except (UnknownModelError, TransportError, SessionError, ValueError) as exc:
+                skipped.append(f"{text} {name}: {exc}")
         return presets, skipped
 
     def _export_setlist_zip(self) -> None:
         """Export every preset of the current setlist to a .zip of .pgp files."""
         if self._workers:
             return
-        count = self.librarian.list.count()
-        if self.midi is None or not count:
-            self.statusBar().showMessage("Exporting a setlist needs the pedal and MIDI")
-            return
-        # Reading a preset means loading it on the pedal: unsaved edits are lost.
-        if self.editor_view.modified and not self._confirm_discard():
+        names = self.librarian.names()
+        if not names:
+            self.statusBar().showMessage("Exporting a setlist needs the pedal")
             return
         path, _filter = QFileDialog.getSaveFileName(
-            self, "Export setlist", f"{self.setlists[self.current_setlist]}.zip",
+            self, "Export setlist", f"{self.setlists[self._setlist]}.zip",
             "Zip archive (*.zip)",
         )
         if not path:
             return
-        setlist = self.current_setlist
+        setlist = self._setlist
         cancel = threading.Event()
-        progress = QProgressDialog("Reading presets…", "Cancel", 0, count, self)
+        progress = QProgressDialog("Reading presets…", "Cancel", 0, len(names), self)
         progress.setWindowTitle("Export setlist")
         progress.setWindowModality(Qt.WindowModal)
         progress.setAutoClose(False)
@@ -608,7 +577,7 @@ class MainWindow(QMainWindow):
             progress.setLabelText(f"Reading {text}…")
 
         def job():
-            presets, skipped = self._read_setlist(setlist, count, cancel.is_set)
+            presets, skipped = self._read_setlist(setlist, names, cancel.is_set)
             error = None
             if not cancel.is_set():
                 try:
@@ -638,7 +607,6 @@ class MainWindow(QMainWindow):
             progress.canceled.disconnect(cancel.set)
             progress.close()
             progress.deleteLater()
-            self._open_editor()  # the pedal reloaded the preset, without unsaved edits
 
         self._export_progress.connect(on_progress)
         progress.show()
@@ -646,80 +614,79 @@ class MainWindow(QMainWindow):
 
     # --- writing to the pedal ---
 
-    @staticmethod
-    def _flush_editor_params(device, editor) -> bool:
-        """Send all of the editor's parameters to the pedal via set_param.
-
-        Used before saving (a save stores the PEDAL's edit buffer) and by the
-        import flow. Each value keeps the type the editor stores, which is the
-        one the pedal accepts. Does not include bypass or model. Does not abort on
-        individual failures: it logs and continues. Returns True (best-effort).
-        """
-        log.info("Sending the editor's parameters to the pedal…")
-        ok_count = 0
-        fail_count = 0
-        for slot in range(len(editor.preset.chain)):
-            block = editor.preset.chain[slot]
-            if block is None:
-                continue
-            try:
-                blk_idx = editor.block_index(slot)
-            except ValueError:
-                continue
-            for i, val in enumerate(block.params):
-                param_idx, extra = editor.param_ref(slot, i)
-                if device.set_param(blk_idx, param_idx, val, extra=extra):
-                    ok_count += 1
-                else:
-                    log.warning("set_param failed (continuing): slot=%d idx=%d", slot, i)
-                    fail_count += 1
-        if fail_count:
-            log.warning("Flush complete: %d ok, %d failures", ok_count, fail_count)
-        return True
-
     def _save_to_pedal(self) -> None:
         if self._workers:
+            self.statusBar().showMessage("Busy with the pedal: NOT saved, try again")
             return
-        slot = self.librarian.loaded
-        if slot is None:
+        ed = self.editor_view.editor
+        if self._loaded is None or ed is None:
             self.statusBar().showMessage("No preset loaded to save")
             return
-        setlist = self.current_setlist
+        setlist, slot = self._loaded
         name = self.editor_view.preset_name
         self.statusBar().showMessage("Saving preset on the pedal…")
+        # Save stores the PEDAL's edit buffer, not ours: send what is still
+        # queued and, if some write failed, the whole preset.
+        self.editor_view.inspector.edit.flush_writes()
+        blob = ed.to_blob() if self._out_of_sync else None
 
         def job():
-            device = self.device
-            ed = self.editor_view.editor
-            if ed is None:
-                return False
-            # Save stores the PEDAL's edit buffer, not ours: push the parameters
-            # the editor shows first, so a save can never persist stale values
-            # (e.g. a knob whose write was coalesced or lost).
-            if self.editor_view.modified:
-                self._flush_editor_params(device, ed)
             log.info("Saving preset “%s” to setlist=%d slot=%d…", name, setlist, slot)
-            return device.save_preset(setlist, slot, name)
+            if blob is not None and not self.device.write_chain_blob(blob):
+                return False
+            return self.device.save_preset(setlist, slot, name)
 
         def on_done(ok: bool) -> None:
             if ok:
                 # Saved OK: clears the unsaved-changes indicator (●), so the
                 # discard dialog does not pop up when switching presets.
+                self._out_of_sync = False
                 self.editor_view.mark_saved()
                 self._status(
                     f"“{name}” saved to slot {self._slot_text(slot)} ✓"
                 )
             else:
-                self.statusBar().showMessage("Error saving to the pedal")
+                self.statusBar().showMessage("The pedal refused the changes: NOT saved")
 
         self._run(job, on_done)
 
-    def _write_chain_to_pedal(self) -> None:
-        """Dump the whole chain to the pedal (op 21) after moving a block.
+    def _write_bypass(self, slot: int, enabled: bool) -> None:
+        ed = self.editor_view.editor
+        self._write_block(
+            lambda: self.device.set_bypass(ed.block_index(slot), enabled),
+            "the bypass",
+        )
 
-        It is a large, chunked write: it goes through `_run` (which pauses the
-        reader) instead of directly, so as not to contend with event polling.
-        """
+    def _write_model(self, slot: int) -> None:
+        ed = self.editor_view.editor
+        if not self._write_block(
+            lambda: self.device.set_model(
+                ed.block_index(slot), ed.preset.chain[slot].model_id
+            ),
+            "the model",
+        ):
+            self._reread()  # show the block the pedal really has
+            QMessageBox.warning(
+                self, "Change model", "The pedal did not accept the model."
+            )
+
+    def _write_block(self, write, what: str) -> bool:
+        """Send a one-block edit; False if the pedal did not take it."""
+        if self._workers:
+            self._chain_write_pending = True  # goes with the whole preset
+            return True
+        try:
+            ok = write()
+        except (TransportError, SessionError, RuntimeError) as exc:
+            log.warning("writing %s failed: %s", what, exc)
+            ok = False
+        if not ok:
+            self._on_write_failed(f"the pedal refused {what}")
+        return ok
+
+    def _write_chain_to_pedal(self) -> None:
+        """Dump the whole preset to the pedal (op 21): moving or clearing a
+        block, assignments, undo. It takes ~0.5 s, so it runs in a Worker."""
         if self._workers:
             self._chain_write_pending = True
             return
@@ -728,25 +695,16 @@ class MainWindow(QMainWindow):
             return
         blob = ed.to_blob()
         self.statusBar().showMessage("Applying change on the pedal…")
-        log.info("[timing] chain write: requested (%d B)", len(blob))
-
-        def job():
-            log.info("[timing] chain write: job start")
-            r = self.device.write_chain_blob(blob)
-            log.info("[timing] chain write: job done (%s)", r)
-            return r
+        self._out_of_sync = True  # until the pedal confirms
 
         def on_done(ok: bool) -> None:
-            log.info("[timing] chain write: on_done (%s)", ok)
             if ok:
-                # The pedal will echo chain_changed for our own write: we drop
-                # it (we already have the state in memory) so as not to re-read.
-                self._suppress_chain_echo += 1
+                self._out_of_sync = False
                 self._status("Change applied on the pedal ✓")
             else:
                 self.statusBar().showMessage("Error applying the change on the pedal")
 
-        self._run(job, on_done)
+        self._run(lambda: self.device.write_chain_blob(blob), on_done)
 
     def _flush_pending_chain_write(self) -> None:
         """Run the chain write queued while a worker was busy, if any.
@@ -775,39 +733,25 @@ class MainWindow(QMainWindow):
             )
         elif kind == "snapshot":
             # A snapshot change rewrites many params: we re-read the preset.
-            self._open_editor()
-        elif kind == "chain_changed":
-            if self._suppress_chain_echo:
-                # Echo of our own chain write: the in-memory editor is already
-                # up to date, no need to re-read (saves ~5 s of handshakes).
-                self._suppress_chain_echo -= 1
-                log.info("chain_changed: own echo, dropped (no re-read)")
-            else:
-                # Reorder done ON the pedal: arrives as a burst (op 49 {75,76}).
-                # We restart the timer on each event → a single re-read once the
-                # burst settles. The re-read must preserve selection + ●
-                # (#2/#4): it is an unsaved edit, not a preset change.
-                self._chain_reread_pending = True
-                to_slot = data.get("to_slot")
-                if to_slot is not None:
-                    # last swap of the burst = final target of the moved block.
-                    self._chain_reread_to_slot = to_slot
-                self._chain_reread_timer.start(500)
-        elif kind == "assignment_changed":
-            # Bypass/controller assignment change done ON the pedal (opcode
-            # 31/34). It does not carry the new blob, so we re-read the active
-            # preset (debounced). If it is an echo of OUR own op 21,
-            # _suppress_chain_echo is active: we ignore it WITHOUT consuming the
-            # flag (the final chain_changed of the same burst consumes it).
-            if not self._suppress_chain_echo:
-                self._chain_reread_pending = True
-                self._chain_reread_timer.start(500)
+            # It comes as two events: the timer makes them one re-read.
+            self._chain_reread_pending = True
+            self._chain_reread_timer.start(50)
+        elif kind in ("chain_changed", "assignment_changed"):
+            # Done ON the pedal (the device layer drops the echoes of our own
+            # dumps), or the pedal's answer to a model change: it does not carry
+            # the new state and arrives as a burst, so the timer turns it into a
+            # single re-read, which preserves selection + ● (#2/#4).
+            self._chain_reread_pending = True
+            to_slot = data.get("to_slot")
+            if to_slot is not None:
+                # last swap of the burst = final target of the moved block.
+                self._chain_reread_to_slot = to_slot
+            self._chain_reread_timer.start(500)
         elif kind == "preset_loaded":
+            self._cancel_reread()
             self._open_editor()
         elif kind == "tempo":
-            value = data.get("value")
-            if value is not None:
-                self.editor_view.toolbar.set_tempo(value)
+            self.editor_view.toolbar.set_tempo(data.get("value"))
 
     def _on_param_from_device(self, raw_block, param, value, extra=False) -> None:
         ed = self.editor_view.editor
@@ -817,6 +761,13 @@ class MainWindow(QMainWindow):
             return  # may be older than what the slider shows now
         slot = ed.slot_from_block_index(raw_block)
         if slot is None:
+            for io in ("input", "output"):
+                if (raw_block == ed.io_block_index(io)
+                        and 0 <= param < len(ed.io_values(io))
+                        and ed.io_values(io)[param] != value):
+                    ed.set_io_param(io, param, value)
+                    self.editor_view.modified = True
+                    self.editor_view.refresh()
             return
         chain = ed.preset.chain
         block = chain[slot] if slot < len(chain) else None
@@ -863,14 +814,9 @@ class MainWindow(QMainWindow):
     # --- helpers ---
 
     def _status(self, tail: str) -> None:
-        if self.midi is None:
-            midi_txt = "MIDI not available"
-        else:
-            # Backend name makes it obvious which OS stack is live (ALSA/CoreMIDI).
-            midi_txt = f"MIDI {self.midi.port} ({self.midi.backend.name})"
-        self.statusBar().showMessage(f"{self._info}  ·  {tail}  ·  {midi_txt}")
+        self.statusBar().showMessage(f"{self._info}  ·  {tail}")
 
-    def _run(self, fn, on_done) -> Worker:
+    def _run(self, fn, on_done, on_failed=None) -> Worker:
         # The reader shares the USB: it is paused while a Worker runs and
         # resumed when it finishes (finished fires on success and on failure).
         if self._notification_reader is not None:
@@ -878,7 +824,7 @@ class MainWindow(QMainWindow):
         worker = Worker(fn)
         worker.setParent(self)
         worker.done.connect(on_done)
-        worker.failed.connect(self._on_failed)
+        worker.failed.connect(on_failed or self._on_operation_failed)
 
         def _cleanup(w=worker):
             self._workers.discard(w)
@@ -896,16 +842,11 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         # Do not let a worker's cleanup flush a queued write during teardown.
         self._chain_write_pending = False
-        if self._notification_reader is not None:
-            self._notification_reader.stop()
-            self._notification_reader.wait(1000)
-            self._notification_reader = None
+        self._stop_notification_reader()
         for w in list(self._workers):
             if w.isRunning():
                 w.wait(3000)
         self.device.disconnect()
-        if self.midi is not None:
-            self.midi.close()  # releases the CoreMIDI client / amidi handle
         super().closeEvent(event)
 
 

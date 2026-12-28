@@ -15,7 +15,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from openpodgo import editor, l6helix  # noqa: E402
+from openpodgo import catalog, editor, l6helix  # noqa: E402
 from openpodgo.ui.editor import EditorView, short_name  # noqa: E402
 
 CAPS = Path(__file__).parent / "fixtures"
@@ -174,18 +174,49 @@ def test_toggle_bypass(app):
     assert view.editor.preset.chain[slot].enabled is not was
 
 
-def test_toggle_bypass_syncs_to_pedal(app):
-    # Issue #2: bypass has no punctual vendor op (not RE'd yet), so it is
-    # synced via the complete blob dump (op 21), for ANY block, with or
-    # without a footswitch assignment. The toggled block is selected so the
-    # op 33 refresh targets it.
+def test_toggle_bypass_and_undo_are_sent_to_the_pedal(app):
     view = _view(app)
-    emitted = []
-    view.chain_write_requested.connect(lambda: emitted.append(True))
+    bypasses, dumps = [], []
+    view.bypass_changed.connect(lambda *a: bypasses.append(a))
+    view.chain_write_requested.connect(lambda: dumps.append(1))
     slot = _slot_of(view, 366)
+    was = view.editor.preset.chain[slot].enabled
     view.toggle_bypass(slot)
-    assert emitted
+    assert bypasses == [(slot, not was)] and not dumps
     assert view._selected_slot() == slot
+    view.undo()
+    assert view.editor.preset.chain[slot].enabled is was and len(dumps) == 1
+    view.redo()
+    assert view.editor.preset.chain[slot].enabled is not was and len(dumps) == 2
+
+
+def test_rows_write_to_the_editor_on_screen(app):
+    """After a re-read of the same preset the rows must not keep the old one:
+    the edit would sound, and Save would then undo it."""
+    view = _view(app)
+    slot = _slot_of(view, 366)
+    view.select_slot(slot)
+    blob = view.editor.to_blob()
+    view.set_preset(editor.PresetEditor(l6helix.parse_blob(blob)), "x", keep_state=True)
+    view.inspector.rows[0].set_value(0.37)
+    assert view.editor.preset.chain[slot].params[0] == pytest.approx(0.37, abs=1e-3)
+
+
+def test_export_errors_are_shown(app, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    view = _view(app)
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: shown.append(a[-1]))
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *a: ("/nonexistent/x.pgp", "")
+    )
+    view._export_dialog()
+    looper = next(n for n in catalog.model_names()
+                  if catalog.display_category(n) == "Looper")
+    view.editor.swap_model(_slot_of(view, 366), looper)
+    view._export_dialog()
+    assert "No such file" in shown[0] and "looper" in shown[1]
 
 
 def test_swap_model_refreshes_chain(app):
@@ -260,157 +291,3 @@ def test_set_preset_without_keep_state_resets(app):
         None,
     )
     assert view._selected == first
-
-
-def test_set_preset_modified_true_starts_with_indicator(app):
-    # spec 06: the pedal reports the active preset as edited → starts with ●.
-    view = _view(app)
-    blob = l6helix.extract_blob((CAPS / "spec02_knob.bin").read_bytes())
-    view.set_preset(
-        editor.PresetEditor(l6helix.parse_blob(blob)),
-        "BassPreset",
-        modified=True,
-    )
-    assert view.modified is True
-    assert "●" in view.toolbar.title_label.text()
-
-
-def test_set_preset_modified_false_starts_clean(app):
-    # By default (un-edited preset) starts clean: ○, no ●.
-    view = _view(app)
-    blob = l6helix.extract_blob((CAPS / "spec02_knob.bin").read_bytes())
-    view.set_preset(
-        editor.PresetEditor(l6helix.parse_blob(blob)),
-        "BassPreset",
-        modified=False,
-    )
-    assert view.modified is False
-    assert "●" not in view.toolbar.title_label.text()
-
-
-def test_set_preset_keep_state_ignores_modified(app):
-    # Regression guard spec 05: with keep_state=True the reorder path
-    # preserves the previous modified and does NOT overwrite it with the
-    # new `modified` arg.
-    view = _view(app)
-    slot = _slot_of(view, 366)
-    view.select_slot(slot)
-    view.inspector.rows[0].set_value(0.55)  # marca modified=True
-    assert view.modified
-
-    blob = l6helix.extract_blob((CAPS / "spec02_knob.bin").read_bytes())
-    view.set_preset(
-        editor.PresetEditor(l6helix.parse_blob(blob)),
-        "BassPreset",
-        keep_state=True,
-        modified=False,
-    )
-    assert view.modified is True
-
-
-def test_import_pgp(app, tmp_path, monkeypatch, preset_a):
-    """Importing a .pgp loads the preset into the editor via context menu."""
-    import shutil
-    from PySide6.QtWidgets import QFileDialog
-    from openpodgo.ui.main_window import MainWindow
-
-    win = MainWindow(autoconnect=False)
-    win.librarian._loaded = 0  # slot destino
-
-    pgp_path = tmp_path / "test.pgp"
-    shutil.copy2(preset_a, pgp_path)
-
-    monkeypatch.setattr(QFileDialog, "getOpenFileName",
-                        lambda *a, **kw: (str(pgp_path), "POD Go Preset (*.pgp)"))
-
-    win._import_preset_to(0)
-
-    ed = win.editor_view.editor
-    assert ed is not None, "Editor should have content after import"
-    assert len(ed.preset.chain) > 0, "Chain should have entries"
-
-
-def test_import_pgp_unknown_model_warning(app, tmp_path, monkeypatch):
-    """Importing a .pgp with an unknown model → empty slot + QMessageBox."""
-    import json
-    from PySide6.QtWidgets import QFileDialog, QMessageBox
-    from openpodgo.ui.main_window import MainWindow
-
-    # No modal in offscreen: silence QMessageBox.information
-    monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: None)
-
-    win = MainWindow(autoconnect=False)
-
-    pgp_path = tmp_path / "unknown.pgp"
-    dsp0 = {
-        "input": {"@input": 0, "@model": "P34_AppDSPFlowInput",
-                  "noiseGate": True, "threshold": -60.0, "decay": 0.05},
-        "output": {"@model": "P34_AppDSPFlowOutput", "@output": 0,
-                   "pan": 0.5, "gain": 0.0},
-    }
-    dsp0["block0"] = {"@position": 0, "@model": "FAKE_Unknown", "@enabled": True}
-    for i in range(1, 10):
-        dsp0[f"block{i}"] = {"@position": i, "@model": "FAKE_Unknown",
-                             "@enabled": False}
-    pgp_path.write_text(json.dumps({
-        "schema": "L6Preset",
-        "version": 6,
-        "meta": {"original": 0, "pbn": 0, "premium": 0},
-        "data": {
-            "device": 2162695,
-            "device_version": 33619968,
-            "meta": {"application": "POD Go Edit", "appversion": 33554432,
-                     "name": "Test", "modifieddate": 0},
-            "tone": {
-                "controller": {"dsp0": {}},
-                "dsp0": dsp0,
-                "dsp1": {},
-                "footswitch": {"dsp0": {}},
-                "global": {"@current_snapshot": 0, "@tempo": 120.0,
-                           "@pedalstate": 0},
-            },
-        },
-    }, indent=2))
-
-    monkeypatch.setattr(QFileDialog, "getOpenFileName",
-                        lambda *a, **kw: (str(pgp_path), "POD Go Preset (*.pgp)"))
-
-    win._import_preset_to(0)
-
-    ed = win.editor_view.editor
-    assert ed is not None
-    assert ed.preset.chain[0] is None, "Unknown model should become empty slot"
-
-
-def test_import_sends_the_file_before_saving(app, monkeypatch, preset_a):
-    """save_preset stores the pedal's edit buffer, so the blob must go first."""
-    import json
-    from openpodgo.ui.main_window import MainWindow
-
-    calls = []
-
-    class Pedal:
-        blob_ok = True
-
-        def write_chain_blob(self, blob):
-            calls.append(("blob", l6helix.parse_blob(blob).chain[0].model_id))
-            return self.blob_ok
-
-        def save_preset(self, setlist, slot, name):
-            calls.append(("save", slot))
-            return False
-
-    pgp = json.loads(preset_a.read_text())
-    win = MainWindow(autoconnect=False)
-    win.device = Pedal()
-    monkeypatch.setattr(win.editor_view, "_import_dialog", lambda: pgp)
-    monkeypatch.setattr(win, "_run", lambda job, on_done, *a: on_done(job()))
-
-    win._import_preset_to(127)
-    first = win.editor_view.editor.preset.chain[0].model_id
-    assert calls == [("blob", first), ("save", 127)]
-
-    calls.clear()
-    Pedal.blob_ok = False  # nothing may be saved if the preset did not arrive
-    win._import_preset_to(127)
-    assert calls == [("blob", first)]

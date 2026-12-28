@@ -77,3 +77,14 @@ def test_request_direct_response_still_works():
     """Normal case without interference: first response is the correct one."""
     t, _ = _make_transport([READ_RESP])
     assert t.request(READ_REQ, timeout_ms=500) == READ_RESP
+
+
+def test_unplugged_pedal_is_told_from_a_timeout():
+    import errno
+
+    import usb.core
+    from openpodgo.usb_transport import DeviceGoneError, _transport_error
+
+    gone = _transport_error("bulk read", usb.core.USBError("x", errno=errno.ENODEV))
+    slow = _transport_error("bulk read", usb.core.USBError("x", errno=errno.ETIMEDOUT))
+    assert isinstance(gone, DeviceGoneError) and not isinstance(slow, DeviceGoneError)

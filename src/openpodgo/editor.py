@@ -14,8 +14,6 @@ from __future__ import annotations
 import copy
 import time
 
-import msgpack
-
 from . import catalog, l6helix
 
 #: POD Go identity in official .pgp files (constant in both fixtures).
@@ -32,6 +30,9 @@ INPUT_PARAM_NAMES = ("noiseGate", "threshold", "decay")
 OUTPUT_PARAM_NAMES = ("pan", "gain")
 INPUT_MODEL = "P34_AppDSPFlowInput"
 OUTPUT_MODEL = "P34_AppDSPFlowOutput"
+
+#: Slots of the chain, without input and output.
+N_SLOTS = 10
 
 #: Second params node of the block (key 12), empty in everything observed.
 BLK_PARAMS_AUX = 12
@@ -133,6 +134,19 @@ BODY_CURSOR = 6
 CURSOR_BLOCK = 98
 
 
+#: MD5 of each of the pedal's 128 IRs ("" = empty): lets an importer find the
+#: right IR when it sits in another slot. The pedal adds it when it saves.
+BODY_IR_TABLE = 12
+
+#: Models that POD Go Edit writes with `@stereo: true` (their default in the
+#: official resources); it writes false for the others that have the attribute.
+STEREO_MODELS = frozenset({"VIC_DynPlateStereo", "VIC_ReverbDynRoomStereo"})
+
+
+class InvalidPresetError(ValueError):
+    """The file is not a POD Go preset, or this app cannot import it whole."""
+
+
 class UnknownModelError(ValueError):
     """The preset uses models outside the catalog: cannot be exported."""
 
@@ -159,8 +173,22 @@ CTRL_SOURCE_LABELS = {
 PGP_EXP_BYPASS_BASE = 13
 CTRL_SOURCE_NUMS = {v: k for k, v in CTRL_SOURCE_LABELS.items()}
 
-#: Default LED color when creating a new bypass assignment ("auto").
-DEFAULT_LED_COLOR = 0
+#: Auto color of a bypass LED (0xRRGGBB) by block category: (off, on). The
+#: pedal does not work it out from a chain dump, so the dump has to carry it.
+#: No exceptions in the 256 presets of a backup; amps and cabs never seen.
+AUTO_LED_COLORS = {
+    "Delay": (0x010900, 0x06FF00),
+    "Dist": (0x080600, 0xD0AF00),
+    "Dyn": (0x080C00, 0x84FF00),
+    "EQ": (0x080C00, 0x84FF00),
+    "Filter": (0x03000B, 0x3200FF),
+    "Mod": (0x00040D, 0x0032FF),
+    "Pitch": (0x03000B, 0x3200FF),
+    "Reverb": (0x100400, 0xFF2D00),
+    "Send/Return": (0x07100C, 0x6BFFCE),
+    "Vol": (0x000D06, 0x00FF80),
+    "Wah": (0x03000B, 0x3200FF),
+}
 
 #: Index that marks an EMPTY controller slot in the per-snapshot values
 #: (body[10][10][i][2]).
@@ -277,8 +305,22 @@ class PresetEditor:
             values[idx] = float(value)
 
     def set_bypass(self, slot: int, enabled: bool) -> None:
+        """Turn a block on/off, as the pedal does (op 41): the state is also
+        recorded in the current snapshot and in the block's footswitch."""
         self._checkpoint()
-        self._block_payload(slot)[l6helix.BLK_ENABLED] = bool(enabled)
+        enabled = bool(enabled)
+        self._block_payload(slot)[l6helix.BLK_ENABLED] = enabled
+        entry = self._fs_entry(slot)
+        if entry is not None:
+            entry[FS_TARGET][FST_ENABLED] = enabled
+            entry[FS_TARGET][FST_LEDCOLOR] = self._auto_led_color(slot, enabled)
+        if self.preset.chain[slot].no_snapshot_bypass:
+            return
+        snaps = self.body.get(l6helix.BODY_SNAPSHOTS) or {}
+        states = snaps.get(l6helix.SNAPS_LIST) or []
+        current = snaps.get(l6helix.SNAPS_CURRENT, 0)
+        if current < len(states):
+            states[current][l6helix.SNAP_ENABLES][slot + 1][1] = enabled
 
     def move_block(self, from_slot: int, to_slot: int) -> None:
         """Move the block from slot `from_slot` to position `to_slot`.
@@ -394,6 +436,7 @@ class PresetEditor:
             raise ValueError(f"{model_name}: no known on-wire category")
         self._check_swap_allowed(slot, model_name)
         self._checkpoint()
+        self._remove_param_assignments(slot)
         if catalog.display_category(model_name) == "Looper":
             self._write_looper(slot, info)
             return
@@ -534,6 +577,21 @@ class PresetEditor:
             c for group in self.body.get(l6helix.BODY_CONTROLLER) or []
             for c in group or []
         ]
+
+    def _remove_param_assignments(self, slot: int) -> None:
+        """Forget what controls the block's parameters, as the pedal does when
+        its model changes. Its bypass assignments stay."""
+        self._remove_controllers([
+            c for c in self._controller_entries()
+            if c[CTL_DEF][CTLD_BLOCK] == slot + 1
+            and c[CTL_DEF][CTLD_KIND] == CTL_KIND_PARAM
+        ])
+        groups = self._fs_groups()
+        for gi, group in enumerate(groups):
+            groups[gi] = [
+                e for e in group or []
+                if e[FS_TARGET][FST_BLOCK] != slot + 1 or _is_bypass_entry(e)
+            ] or None
 
     def _remove_controllers(self, doomed: list[dict]) -> None:
         """Remove those body[4] entries and their per-snapshot values."""
@@ -703,16 +761,19 @@ class PresetEditor:
             groups[gi] = kept or None
         return found
 
+    def _auto_led_color(self, slot: int, enabled: bool) -> int:
+        return AUTO_LED_COLORS.get(self.slot_category(slot), (0, 0))[enabled]
+
     def _new_fs_entry(self, slot: int) -> dict:
         """New bypass entry, cloning the skeleton observed in body[3]."""
-        blk = self.preset.chain[slot]
+        enabled = self.preset.chain[slot].enabled
         return {
             FS_ORDER: 0,
             FS_TARGET: {
                 FST_KIND: FST_KIND_BYPASS,
                 FST_LABEL: self._model_display(slot) + "\x00",
-                FST_LEDCOLOR: DEFAULT_LED_COLOR,
-                FST_ENABLED: bool(blk.enabled) if blk else False,
+                FST_LEDCOLOR: self._auto_led_color(slot, enabled),
+                FST_ENABLED: enabled,
                 FST_BLOCK: slot + 1,
             },
             FS_MOMENTARY: False,
@@ -783,8 +844,10 @@ class PresetEditor:
             if s == slot and pidx == param_idx:
                 self._checkpoint(tag=("ctl", slot, param_idx))
                 ctl_def = ctl[CTL_DEF]
-                ctl_def[CTLD_MIN] = float(lo)
-                ctl_def[CTLD_MAX] = float(hi)
+                # Same on-wire type as the parameter, like `set_param`.
+                kind = type(ctl_def[CTLD_MAX])
+                as_wire = (lambda v: int(round(v))) if kind is int else kind
+                ctl_def[CTLD_MIN], ctl_def[CTLD_MAX] = as_wire(lo), as_wire(hi)
                 return
         raise ValueError(f"slot {slot} param {param_idx} has no controller")
 
@@ -880,6 +943,11 @@ class PresetEditor:
             "global": self._pgp_global(),
         }
         tone.update(self._pgp_snapshots())
+        if body.get(BODY_IR_TABLE):
+            tone["irUuidTable"] = {
+                f"{i:03d}": l6helix.text(md5)
+                for i, md5 in enumerate(body[BODY_IR_TABLE])
+            }
         return {
             "data": {
                 "device": DEVICE_ID,
@@ -967,6 +1035,8 @@ class PresetEditor:
             "@position": position,
             "@type": info.type,
         }
+        if "@stereo" in info.uncertain:
+            block["@stereo"] = md.name in STEREO_MODELS
         block.update(zip(md.params, values))
         return block
 
@@ -1093,14 +1163,24 @@ class PresetEditor:
     # --- import .pgp ---
 
     @classmethod
-    def from_pgp(cls, pgp: dict) -> tuple[PresetEditor, list[str]]:
-        tone = pgp.get("data", {}).get("tone", {})
-        dsp0 = tone.get("dsp0", {})
-        warnings: list[str] = []
+    def from_pgp(cls, pgp: dict) -> PresetEditor:
+        """Editor over the preset of a .pgp file.
+
+        Raises InvalidPresetError if the file is not a POD Go preset or uses a
+        model that cannot be written to the pedal: importing it without that
+        block would silently save a different preset.
+        """
+        data = pgp.get("data") if isinstance(pgp, dict) else None
+        tone = data.get("tone") if isinstance(data, dict) else None
+        dsp0 = tone.get("dsp0") if isinstance(tone, dict) else None
+        if not isinstance(dsp0, dict) or not {"input", "output"} <= dsp0.keys():
+            raise InvalidPresetError("this file is not a POD Go preset")
+        if data.get("device") != DEVICE_ID:
+            raise InvalidPresetError("this preset is for another device")
+        chain = cls._pgp_to_dsp0(dsp0)
         tone_ctl = tone.get("controller", {}).get("dsp0", {})
         tone_fs = tone.get("footswitch", {}).get("dsp0", {})
         tone_global = tone.get("global", {})
-        chain = cls._pgp_to_dsp0(dsp0, warnings)
         controllers, indexes = _pgp_to_controllers(tone_ctl, tone_fs, dsp0)
         # Same sections and order as the presets the pedal itself stores.
         body: dict = {
@@ -1117,42 +1197,42 @@ class PresetEditor:
             },
             l6helix.BODY_SNAPSHOTS: _pgp_to_snapshots(tone, indexes),
         }
+        ir_table = tone.get("irUuidTable")
+        if ir_table:
+            body[BODY_IR_TABLE] = [
+                ir_table.get(f"{i:03d}", "") + "\x00" for i in range(128)
+            ]
         dummy = l6helix.Preset(
             chain=[], input_params=[], output_params=[], tempo=None,
             current_snapshot=0, snapshots=[], product="", firmware="",
             body=body,
         )
-        editor = cls(dummy)
-        return editor, warnings
+        return cls(dummy)
 
     @staticmethod
-    def _pgp_to_dsp0(dsp0: dict, warnings: list[str]) -> dict:
-        full: list[dict] = []
-        # input first, then blocks in order, then output last
-        keys = [k for k in ("input",) if k in dsp0]
-        keys += sorted(k for k in dsp0 if k.startswith("block"))
-        keys += [k for k in ("output",) if k in dsp0]
-        for key in keys:
-            value = dsp0[key]
-            if key == "input":
-                full.append(_pgp_to_input(value))
-            elif key == "output":
-                full.append(_pgp_to_output(value))
-            elif isinstance(value, dict):
-                model = value.get("@model")
-                if model is None:
-                    full.append({l6helix.ENTRY_CLASS: l6helix.CLASS_EMPTY,
-                                 l6helix.ENTRY_PAYLOAD: None})
-                else:
-                    info = catalog.model_info(model)
-                    if (info is not None and info.wire_id is not None
-                            and info.param_order is not None
-                            and info.wire_category is not None):
-                        full.append(_pgp_to_block(value, info))
-                    else:
-                        warnings.append(model)
-                        full.append({l6helix.ENTRY_CLASS: l6helix.CLASS_EMPTY,
-                                     l6helix.ENTRY_PAYLOAD: None})
+    def _pgp_to_dsp0(dsp0: dict) -> dict:
+        full = [_pgp_to_input(dsp0["input"])]
+        unknown = []
+        for slot in range(N_SLOTS):
+            value = dsp0.get(f"block{slot}") or {}
+            model = value.get("@model")
+            if model is None:
+                full.append({l6helix.ENTRY_CLASS: l6helix.CLASS_EMPTY,
+                             l6helix.ENTRY_PAYLOAD: None})
+                continue
+            info = catalog.model_info(model)
+            if (info is None or info.wire_id is None or info.param_order is None
+                    or info.wire_category is None
+                    # its .pgp form is not reverse-engineered (see _pgp_dsp0)
+                    or info.category == "Looper"):
+                unknown.append(model)
+                continue
+            full.append(_pgp_to_block(value, info))
+        if unknown:
+            raise InvalidPresetError(
+                "it uses models this app cannot import: " + ", ".join(unknown)
+            )
+        full.append(_pgp_to_output(dsp0["output"]))
         return {21: 0, l6helix.DSP_CHAIN: full}
 
 
@@ -1191,6 +1271,15 @@ def _pgp_to_output(value: dict) -> dict:
     }
 
 
+def _wire_value(value, spec: catalog.ParamSpec | None):
+    """`value` with the type the pedal stores: JSON may say 1 for 1.0."""
+    if spec is None:
+        return value
+    if spec.is_bool:
+        return bool(value)
+    return int(value) if spec.value_type == 0 else float(value)
+
+
 def _pgp_to_block(value: dict, info: catalog.ModelInfo) -> dict:
     order = info.param_order
     values = []
@@ -1201,7 +1290,7 @@ def _pgp_to_block(value: dict, info: catalog.ModelInfo) -> dict:
             v = info.defaults[pname]
         else:
             v = 0.0
-        values.append(v)
+        values.append(_wire_value(v, info.params.get(pname)))
     n_extras = sum(1 for p in order if p.startswith("@"))
     enabled = value.get("@enabled", True)
     if isinstance(enabled, (int, float)):

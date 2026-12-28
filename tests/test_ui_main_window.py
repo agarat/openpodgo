@@ -2,7 +2,6 @@
 right; without a pedal there is no error modal (offline state + Reconnect)."""
 
 import os
-import time
 from collections import deque
 import types
 
@@ -109,7 +108,7 @@ def _load_into_editor(win):
     """Loads the BassPreset fixture into the window's editor."""
     blob = l6helix.extract_blob((CAPS / "spec02_knob.bin").read_bytes())
     pre = l6helix.parse_blob(blob)
-    state = types.SimpleNamespace(name="BassPreset", slot=0)
+    state = types.SimpleNamespace(name="BassPreset", setlist=1, slot=0)
     win.editor_view.set_preset(editor.PresetEditor(pre), state.name)
     return state, pre
 
@@ -173,8 +172,7 @@ def test_activate_preset_limpia_reread_pendiente(app):
     # A deliberate preset change discards a pending reorder re-read:
     # it must not inherit keep_state or the reorder slot.
     win = _window(app)
-    win.midi = object()  # presencia de MIDI (no se usa: stubeamos _run)
-    win._run = lambda fn, on_done: None  # no lanzar worker real
+    win._run = lambda *a: None  # no lanzar worker real
     win._chain_reread_pending = True
     win._chain_reread_to_slot = 3
     win._activate_preset(5)
@@ -189,7 +187,7 @@ def test_chain_write_con_worker_ocupado_queda_pendiente(app):
     win = _window(app)
     _load_preset(win)
     runs = []
-    win._run = lambda fn, on_done: runs.append(fn)
+    win._run = lambda fn, *a: runs.append(fn)
     win.editor_view.select_slot(0)
     win._workers.add(object())  # simula un worker en vuelo
     try:
@@ -214,19 +212,6 @@ def test_show_preset_descarta_chain_write_pendiente(app):
     blob = l6helix.extract_blob((CAPS / "spec02_knob.bin").read_bytes())
     win._show_preset(state, l6helix.parse_blob(blob))
     assert win._chain_write_pending is False
-
-
-def test_eco_de_dos_chain_writes_seguidos_no_dispara_reread(app):
-    # Two back-to-back chain writes → two echoes; both must be swallowed
-    # without arming a re-read.
-    win = _window(app)
-    win._suppress_chain_echo = 2
-    for _ in range(2):  # each burst: assignment events, then chain_changed
-        win._on_device_event({"type": "assignment_changed", "data": {}})
-        win._on_device_event({"type": "chain_changed", "data": {}})
-    assert win._suppress_chain_echo == 0
-    assert win._chain_reread_pending is False
-    assert not win._chain_reread_timer.isActive()
 
 
 # --- block focus on the pedal (spec 12: op 78 selects the block) ---
@@ -323,48 +308,6 @@ def test_font_scale_env(app, monkeypatch):
     apply_dark_theme(app)
 
 
-class _FakePedal:
-    """Pedal + MIDI: slot 1 never loads, slot 2 has a model with no .pgp mapping."""
-
-    connected = True
-
-    def __init__(self):
-        self.slot = 3
-        self.pre = l6helix.parse_blob(
-            l6helix.extract_blob((CAPS / "spec02_knob.bin").read_bytes())
-        )
-
-    def recall(self, _setlist, slot):
-        if slot != 1:
-            self.slot = slot
-
-    def active_state(self):
-        return types.SimpleNamespace(setlist=0, slot=self.slot, name=f"A/B {self.slot}")
-
-    def active_preset(self):
-        return self.pre
-
-
-def test_read_setlist_reports_unreadable_slots_and_returns_home(app, monkeypatch):
-    from openpodgo.ui import main_window
-    monkeypatch.setattr(main_window, "RECALL_SETTLE_S", 0)
-    win = _window(app)
-    win.device = win.midi = pedal = _FakePedal()
-    to_pgp = editor.PresetEditor.to_pgp
-
-    def fake_to_pgp(self, name):
-        if name == "A/B 2":
-            raise editor.UnknownModelError("looper")
-        return to_pgp(self, name)
-
-    monkeypatch.setattr(editor.PresetEditor, "to_pgp", fake_to_pgp)
-    presets, skipped = win._read_setlist(0, 4, lambda: False)
-    assert [text for text, _name, _pgp in presets] == ["01A", "01D"]
-    assert [s[:3] for s in skipped] == ["01B", "01C"]
-    assert pedal.slot == 3  # back on the preset the user had loaded
-    win.device = main_window.PodGo()  # closing the window must not touch the fake
-
-
 def test_save_presets_zip_names_and_content(tmp_path):
     import json
     import zipfile
@@ -390,32 +333,6 @@ def test_save_presets_zip_failure_keeps_the_previous_file(tmp_path, monkeypatch)
         save_presets_zip([("01A", "x", {})], path)
     assert path.read_bytes() == b"previous"
     assert [p.name for p in tmp_path.iterdir()] == ["x.zip"]
-
-
-def test_export_zip_write_error_is_not_a_disconnection(app, monkeypatch):
-    from PySide6.QtWidgets import QFileDialog, QMessageBox
-    from openpodgo.ui import main_window
-    monkeypatch.setattr(main_window, "RECALL_SETTLE_S", 0)
-    win = _window(app)
-    win.device = win.midi = _FakePedal()
-    win.setlists = ["User"]
-    win.librarian.set_setlists(["User"], 0)
-    win.librarian.list.addItem("01A")
-    monkeypatch.setattr(win, "_open_editor", lambda: None)
-    monkeypatch.setattr(
-        QFileDialog, "getSaveFileName", lambda *a, **k: ("/nonexistent/x.zip", "")
-    )
-    warnings = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
-    win._export_setlist_zip()
-    for _ in range(500):
-        app.processEvents()
-        if warnings and not win._workers:
-            break
-        time.sleep(0.01)
-    assert warnings and "Could not write the file" in warnings[0]
-    assert win.librarian.list.count() == 1  # not switched to offline
-    win.device = main_window.PodGo()
 
 
 def test_late_echo_does_not_move_the_slider_and_extras_map_to_the_tail(app):

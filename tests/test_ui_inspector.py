@@ -463,3 +463,23 @@ def _int_model_id(ed) -> int:
         if any(isinstance(v, int) and not isinstance(v, bool) for v in blk.params):
             return blk.model_id
     raise AssertionError("the fixture has no int parameter")
+
+
+def test_knob_accepts_the_number_as_shown(app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from openpodgo.ui.inspector import ValueSpinBox
+
+    def typed(vmin, vmax, text):
+        spin = ValueSpinBox(vmin, vmax)
+        spin.setValue(vmin)
+        spin.selectAll()
+        QTest.keyClicks(spin, text)
+        QTest.keyClick(spin, Qt.Key_Return)
+        return spin.value()
+
+    assert typed(0.0, 1.0, "50") == pytest.approx(0.5)
+    assert typed(0.0, 1.0, "100") == pytest.approx(1.0)
+    assert typed(0.0, 1.0, "33.3") == pytest.approx(0.333)
+    assert typed(-60.0, 12.0, "-12.5") == pytest.approx(-12.5)
+    assert 0.0 <= typed(0.0, 1.0, "150") <= 1.0

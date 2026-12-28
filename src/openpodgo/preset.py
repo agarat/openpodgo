@@ -227,26 +227,18 @@ def parse_preset_list(raw: bytes) -> list[PresetEntry]:
 # --- Active preset reading (objects 22 and 23, spec 02 Phase B) ---
 
 #: Open vendor objects (key 100). Full map: docs/specs/02-lab-notes.md.
-OBJ_SLOT_CHECKSUMS = 14
+OBJ_STORED_PRESET = 4
 OBJ_ACTIVE_PRESET = 22
 OBJ_ACTIVE_STATE = 23
 
 
 @dataclass
 class ActiveState:
-    """Which preset is active on the pedal (object 23).
-
-    `edited` is for future use: if a pedal capture revealed an explicit
-    "edited" flag in object 23 it would be filled from there. Today it
-    stays `None` — key 117, the only candidate, is RULED OUT (stays False
-    after editing; see docs/specs/06-lab-notes.md). Edited detection goes
-    through comparison in `device.PodGo.active_preset_is_edited`.
-    """
+    """Which preset is active on the pedal (object 23)."""
 
     setlist: int
     slot: int
     name: str
-    edited: bool | None = None
 
 
 def read_object(session: Session, k100: int, k101: dict | None = None) -> bytes:
@@ -289,34 +281,16 @@ def read_active_preset(session: Session) -> l6helix.Preset:
     return l6helix.parse_blob(l6helix.extract_blob(buf))
 
 
-def parse_slot_checksums(buf: bytes) -> dict[int, int | None]:
-    """Decode the per-slot checksum table (object 14).
-
-    Object 14 carries in key 104 an array of 128 maps ``{slot: crc32}``
-    (one u32 per slot of the setlist). It is the content "seal" the pedal
-    maintains per stored preset (probably the same u32 emitted by key 116
-    of the save event; see docs/specs/06-lab-notes.md). Serves as a cheap
-    comparator to detect edited without diffing the entire blob.
-
-    Returns a dict ``{slot: crc32}``; empty slots arrive as ``None``
-    (real captures have slots without presets). Tolerates malformed entries
-    by skipping them.
-    """
-    result = l6helix.extract_result(buf)
-    out: dict[int, int | None] = {}
-    if isinstance(result, list):
-        for el in result:
-            if isinstance(el, dict) and len(el) == 1:
-                (slot, crc), = el.items()
-                if isinstance(slot, int) and (crc is None or isinstance(crc, int)):
-                    out[slot] = crc
-    return out
-
-
-def read_slot_checksums(session: Session, setlist: int = 0) -> dict[int, int | None]:
-    """Read the per-slot checksum table for the setlist (object 14)."""
-    buf = read_object(session, OBJ_SLOT_CHECKSUMS, {107: setlist, 101: 2})
-    return parse_slot_checksums(buf)
+def read_stored_preset(
+    session: Session, setlist: int, slot: int
+) -> l6helix.Preset | None:
+    """Read a stored preset WITHOUT loading it (object 4); None if empty."""
+    buf = read_object(
+        session, OBJ_STORED_PRESET, {107: setlist, 108: slot, 101: 2}
+    )
+    if l6helix.extract_result(buf) is None:
+        return None
+    return l6helix.parse_blob(l6helix.extract_blob(buf))
 
 
 def parse_active_state(result: dict) -> ActiveState:
@@ -342,10 +316,14 @@ def load_pgp(path: str | Path) -> dict:
 
 
 def save_pgp(data: dict, path: str | Path) -> None:
-    """Save a preset as .pgp (JSON) preserving stable formatting."""
-    Path(path).write_text(
-        json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    """Save a preset as .pgp (JSON); a failure keeps the previous file."""
+    text = json.dumps(data, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+    part = Path(f"{path}.part")
+    try:
+        part.write_text(text, encoding="utf-8")
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def save_presets_zip(presets: list[tuple[str, str, dict]], path: str | Path) -> None:

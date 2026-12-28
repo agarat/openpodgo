@@ -1,7 +1,7 @@
 # POD Go Edit vs PodGo Lab — Feature Comparison Matrix
 
 Based on the *POD Go Edit Pilot's Guide* (v2.50) compared against the current
-PodGo Lab code (June 2026).
+PodGo Lab code (December 2026).
 
 **Legend:**
 - ✅ = implemented (and tested offline)
@@ -18,12 +18,12 @@ PodGo Lab code (June 2026).
 | C-01 | Bulk USB transport (5-packet handshake, session) | ✅ | `usb_transport.py`, `session.py` |
 | C-02 | Streaming + preset parsing (MessagePack) | ✅ | `preset.py`, pattern scan |
 | C-03 | PodGo API (connect, list_setlists, list_presets) | ✅ | `device.py` |
-| C-04 | MIDI (PC, CC32, snapshots, FS, tap) | ✅ | `midi.py` over ALSA (`amidi`, Linux) or CoreMIDI (macOS) |
+| C-04 | MIDI (PC, CC32, snapshots, FS, tap) | ✅ | `midi.py` over ALSA (`amidi`, Linux) or CoreMIDI (macOS). For scripts: the app itself only uses USB. |
 | C-05 | 571-model catalog from official resources | ✅ 🔬 | `catalog.py` + `data/models.json`. Validate against pedal. |
 | C-06 | Write to pedal (set_param, set_model, save, change_preset) | ✅ 🔬 | `device.py` + `session.py` (WriteSession). Pending visual verification. |
 | C-07 | Bidirectional live sync (EventSession + NotificationReader) | ✅ 🔬 | `notifications.py` + dispatcher in `main_window.py`. 23 tests. |
 | C-08 | Block reorder (write_chain_blob) | ✅ 🔬 | `device.write_chain_blob()`. Pending live caret verification. |
-| C-09 | "Edited preset" indicator (spec 06) | 🟡 | Gated by `_OBJ14_CRC_CONFIRMED`. RE done offline, real checksum missing. |
+| C-09 | "Edited preset" indicator on startup (spec 06) | ❌ | Removed in spec 16. Would be a comparison of op 4 (stored) with object 22 (active). |
 | C-10 | Undo/Redo in in-memory editor | ✅ | `editor.EditorState.undo_stack` |
 
 ---
@@ -34,11 +34,11 @@ PodGo Lab code (June 2026).
 |------|---------|--------|-------|
 | L-01 | List setlists (Factory + User, 8 each) | ✅ | `librarian.py` |
 | L-02 | List presets by setlist (slots 0-127) | ✅ | |
-| L-03 | Recall preset by click | ✅ | `change_preset()` |
-| L-04 | Preset search/filter by name | ✅ | QSortFilterProxyModel in `librarian.py` |
-| L-05 | Drag presets between slots (reorder on pedal) | ✅ 🔬 | |
-| L-06 | Import preset (.pgp) | ✅ | `editor.from_pgp()` |
-| L-07 | Export preset (.pgp) | ✅ | `editor.to_pgp()`, round-trip validated |
+| L-03 | Recall preset by click | ✅ | `change_preset()` over USB |
+| L-04 | Preset search/filter by name | ❌ | |
+| L-05 | Drag presets between slots (reorder on pedal) | ❌ | |
+| L-06 | Import preset (.pgp) | ✅ | `editor.from_pgp()`; no looper |
+| L-07 | Export preset (.pgp) | ✅ | `editor.to_pgp()`, round-trip validated on 162 presets; no looper. Whole setlist to .zip without loading each preset. |
 | L-08 | **IR Library** (128 slots + import/export .wav/.hir) | ❌ | No code or spec yet. .hir format = header + IR data. |
 | L-09 | **Backup/Restore** (.pgb) | 🟡 | `pgb.py` reads backups. Backup write + UI missing. |
 
@@ -75,8 +75,8 @@ PodGo Lab code (June 2026).
 
 | Code | Feature | Status | Notes |
 |------|---------|--------|-------|
-| N-01 | Snapshot recall by MIDI | ✅ | |
-| N-02 | Set snapshot (write current state) | ✅ 🔬 | `device.set_snapshot()` |
+| N-01 | Snapshot recall | ✅ | `device.set_snapshot()` over USB |
+| N-02 | Edit the current snapshot (bypass) | ✅ | Recorded by the pedal and by `editor.set_bypass()` |
 | N-03 | **Copy/Paste snapshot** | ❌ | |
 | N-04 | **Rename snapshot** | ❌ | |
 | N-05 | **Customize snapshot/footswitch colors and labels** | ❌ | |

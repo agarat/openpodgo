@@ -365,38 +365,6 @@ def test_device_change_preset():
     assert body[100] == 20 and body[101] == {107: 1, 108: 7}
 
 
-def test_flush_editor_params_resilient():
-    """_flush_editor_params doesn't abort if an individual set_param fails (uses internal retry)."""
-    from openpodgo.ui.main_window import MainWindow
-    from openpodgo.editor import PresetEditor
-
-    cap = CAPS / "spec02_knob.bin"
-    pre = l6helix.parse_blob(l6helix.extract_blob(cap.read_bytes()))
-    ed = PresetEditor(pre)
-
-    # Count total params
-    n = 0
-    for slot in range(len(pre.chain)):
-        block = pre.chain[slot]
-        if block is None:
-            continue
-        try:
-            ed.block_index(slot)
-        except ValueError:
-            continue
-        n += len(block.params)
-
-    pod, t = _make_pod_with_mock()
-    ok_echo = _write_resp_from({102: 1001, 103: 0})
-    # A successful set_param needs 3 responses (ack + echo + ack).
-    # With the internal retry, each set_param always does 1 attempt and doesn't
-    # retry because the mock always returns success.
-    t.responses = [b"\x00" * 16, ok_echo, b"\x00" * 16] * n
-
-    result = MainWindow._flush_editor_params(pod, ed)
-    assert result is True
-
-
 # --- write drain: stop at our own echo (per-write cost) ---
 
 
@@ -538,3 +506,77 @@ def test_handshake_recovers_when_the_pedal_answers_the_priming_magic(monkeypatch
     s._handshaken = True
     s.handshake()
     assert s.is_open
+
+
+class _Events:
+    """Event session whose polls return scripted (opcode, data) batches."""
+
+    def __init__(self, *batches):
+        self.batches = list(batches)
+
+    def poll(self):
+        batch = self.batches.pop(0) if self.batches else []
+        return [
+            b"\x00" * 24 + msgpack.packb({105: op, 106: data}) for op, data in batch
+        ]
+
+
+def _held(pod):
+    return [packets.decode_event_body(f)[105] for f in pod._held_events]
+
+
+def test_chain_dump_drops_its_own_echoes_and_keeps_the_rest():
+    pod, _t = _make_pod_with_mock()
+    pod._event_session = _Events(
+        [(34, {}), (30, {})], [(31, {}), (21, None), (20, {102: 7, 103: 0}), (21, None)]
+    )
+    assert pod._wait_applied(7) is True
+    # 30: a knob turned meanwhile; the last 21 came after our dump had finished
+    assert _held(pod) == [30, 21]
+
+
+def test_chain_dump_echo_can_come_after_the_report():
+    pod, _t = _make_pod_with_mock()
+    pod._event_session = _Events([(20, {102: 7, 103: 0})], [(31, {})], [(21, None)])
+    assert pod._wait_applied(7) is True
+    assert _held(pod) == [] and not pod._event_session.batches
+
+
+def test_chain_dump_without_echo_does_not_wait_the_whole_timeout():
+    import time
+
+    pod, _t = _make_pod_with_mock()
+    pod.ECHO_TIMEOUT_S = 0.01
+    pod._event_session = _Events([(20, {102: 7, 103: 0})])
+    start = time.monotonic()
+    assert pod._wait_applied(7) is True
+    assert time.monotonic() - start < 1
+
+
+def test_reads_keep_the_other_channels_alive():
+    from types import SimpleNamespace
+
+    pod, _t = _make_pod_with_mock()
+    alive = []
+    pod._write_session = SimpleNamespace(keepalive=lambda: alive.append(1))
+    pod._event_session = _Events([(30, {})])
+    assert pod._exclusive(lambda: "data") == "data"
+    assert alive and _held(pod) == [30]
+
+
+def test_change_preset_waits_until_it_is_loaded(monkeypatch):
+    pod, t = _make_pod_with_mock()
+    t.responses = [_write_resp_from({102: 1, 103: 1, 104: None})]
+    pod._event_session = _Events(
+        [], [(20, {102: 1, 103: 0}), (8, {106: {107: 1, 108: 7}})], [(30, {})]
+    )
+    assert pod.change_preset(1, 7) is True
+    assert _held(pod) == [20]  # the "loaded" event is ours: nobody re-reads for it
+
+
+def test_set_bypass_sends_op41():
+    pod, t = _make_pod_with_mock()
+    t.responses = [b"\x00" * 16, _ok_resp(), b"\x00" * 16]
+    assert pod.set_bypass(3, True) is True
+    body = packets.decode_open_body(t.sent[0])
+    assert body[100] == 41 and body[101] == {98: 3, 59: True}

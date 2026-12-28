@@ -1,5 +1,7 @@
 # Spec 06 — Lab notes: RE of the "edited preset" indicator ("E")
 
+> Historical: this detection was removed in [spec 16](16-audit-fixes.md).
+
 **Offline** research into how the POD Go exposes the "edited-unsaved" state
 (the "E" on the pedal's screen). Only captures from
 `captures/win-captures/` of POD Go Edit (Windows) — no pedal.

@@ -1,5 +1,7 @@
 # Spec 06 — "Edited preset" indicator on startup
 
+> Historical: this detection was removed in [spec 16](16-audit-fixes.md).
+
 ## TODO item covered
 
 - **#1** — If the pedalboard is on an **unsaved** preset at startup

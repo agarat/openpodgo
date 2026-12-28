@@ -132,8 +132,32 @@ def test_tempo():
     raw = _notif({105: 22, 106: {82: 0, 68: 9, 121: 25, 106: {118: 16, 119: 120.0}}})
     ev = parse_notification(raw)
     assert ev["type"] == "tempo"
-    assert ev["data"]["param_id"] == 16
     assert abs(ev["data"]["value"] - 120.0) < 1e-3
+
+
+def test_other_global_settings_are_not_the_tempo():
+    # Id 28 is the active slot: it arrives on every preset change.
+    raw = _notif({105: 22, 106: {82: 0, 68: 9, 121: 25, 106: {118: 28, 119: 127}}})
+    assert parse_notification(raw) is None
+
+
+def test_reader_stops_when_the_pedal_is_gone():
+    from PySide6.QtCore import Qt
+    from openpodgo.notifications import NotificationReader
+    from openpodgo.usb_transport import DeviceGoneError
+
+    polls, lost = [], []
+
+    def poll():
+        polls.append(1)
+        raise DeviceGoneError("gone") if len(polls) == 3 else RuntimeError("glitch")
+
+    reader = NotificationReader(poll)
+    reader.lost.connect(lambda: lost.append(1), Qt.DirectConnection)
+    reader.resume()
+    reader.start()
+    assert reader.wait(3000)
+    assert len(polls) == 3 and lost == [1]
 
 
 def test_preset_name():

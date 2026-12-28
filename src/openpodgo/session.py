@@ -9,7 +9,7 @@ import logging
 import time
 
 from . import packets
-from .usb_transport import TransportError, UsbTransport
+from .usb_transport import DeviceGoneError, TransportError, UsbTransport
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +103,8 @@ class Session:
                 self._handshaken = True
                 log.info("Handshake completed (attempt %d)", attempt + 1)
                 return
+            except DeviceGoneError:
+                raise
             except TransportError as exc:
                 last_exc = exc
                 wait = BACKOFF_BASE_MS * (2 ** attempt)
@@ -202,6 +204,8 @@ class WriteSession:
                     attempt + 1, self._cursor,
                 )
                 return
+            except DeviceGoneError:
+                raise
             except TransportError as exc:
                 last_exc = exc
                 wait = BACKOFF_BASE_MS * (2 ** attempt)
@@ -404,6 +408,8 @@ class EventSession:
                     "cursor=%#06x", self._cursor,
                 )
                 return
+            except DeviceGoneError:
+                raise
             except TransportError as exc:
                 last_exc = exc
                 wait = BACKOFF_BASE_MS * (2 ** attempt)
@@ -449,6 +455,8 @@ class EventSession:
                 )
             try:
                 self.transport.read(self.POLL_TIMEOUT_MS)  # events go to `events`
+            except DeviceGoneError:
+                raise
             except TransportError:
                 break  # nothing (more) for now
             if not events:

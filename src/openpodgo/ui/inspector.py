@@ -19,7 +19,7 @@ from functools import lru_cache
 log = logging.getLogger(__name__)
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter
+from PySide6.QtGui import QColor, QIcon, QPainter, QValidator
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -31,7 +31,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QPushButton,
     QScrollArea,
     QSlider,
     QStackedWidget,
@@ -91,16 +90,34 @@ class ValueSpinBox(QDoubleSpinBox):
     it uses compact notation.
     """
 
+    _knob = False
+
     def __init__(self, vmin: float, vmax: float) -> None:
         super().__init__()
-        self._knob = (vmin, vmax) == (0.0, 1.0)
-        self.setRange(vmin, vmax)
         self.setDecimals(4)
-        self.setSingleStep(0.01 if self._knob else (vmax - vmin) / 100 or 1.0)
+        self.set_limits(vmin, vmax)
         self.setKeyboardTracking(False)
         self.setButtonSymbols(QDoubleSpinBox.UpDownArrows)
         self.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.setFixedWidth(86)
+
+    def set_limits(self, vmin: float, vmax: float) -> None:
+        self._knob = (vmin, vmax) == (0.0, 1.0)
+        self.setRange(vmin, vmax)
+        self.setSingleStep(0.01 if self._knob else (vmax - vmin) / 100 or 1.0)
+
+    def validate(self, text: str, pos: int):
+        """Judge the number as shown: Qt would check a knob's "50" against 0..1."""
+        try:
+            value = float(text.replace(",", "."))
+        except ValueError:
+            partial = text.strip() in ("", "-", ".", ",", "-.", "-,")
+            return (QValidator.Intermediate if partial else QValidator.Invalid,
+                    text, pos)
+        if self._knob:
+            value /= 100
+        ok = self.minimum() <= value <= self.maximum()
+        return (QValidator.Acceptable if ok else QValidator.Intermediate, text, pos)
 
     def textFromValue(self, value: float) -> str:
         if self._knob:
@@ -876,6 +893,7 @@ class InspectorPanel(QWidget):
         super().__init__()
         self._slot: int | None = None
         self._model_id: int | None = None
+        self._editor: PresetEditor | None = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -917,7 +935,8 @@ class InspectorPanel(QWidget):
 
     def show_block(self, editor: PresetEditor, slot: int, on_modified,
                    device=None) -> None:
-        """Show the slot's block (rebuild only if slot/model changed)."""
+        """Show the slot's block (rebuild only if editor/slot/model changed:
+        the rows write to the editor they were built for)."""
         block = editor.preset.chain[slot]
         if block is None:
             self._slot, self._model_id = slot, None
@@ -933,7 +952,9 @@ class InspectorPanel(QWidget):
         )
         display = _display_name(model_name, block.model_id)
         self.header.set_block(category, model_name, display, block.enabled)
-        same = (slot, block.model_id) == (self._slot, self._model_id)
+        same = editor is self._editor and (
+            (slot, block.model_id) == (self._slot, self._model_id)
+        )
         if same and self.edit.rows:
             self.edit.update_values(block)
         else:
@@ -945,6 +966,7 @@ class InspectorPanel(QWidget):
             self.models.set_current_model(model_name)
             self.set_mode("edit")
         self._slot, self._model_id = slot, block.model_id
+        self._editor = editor
 
     def show_io(self, editor: PresetEditor, io: str, on_modified,
                 device=None) -> None:

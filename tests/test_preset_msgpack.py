@@ -113,28 +113,5 @@ def test_parse_active_state():
     result = {107: 1, 108: 9, 109: b"BassPreset\x00", 117: True}
     state = preset.parse_active_state(result)
     assert (state.setlist, state.slot, state.name) == (1, 9, "BassPreset")
-    # `edited` is for the future: currently stays None (key 117 is discarded, spec 06).
-    assert state.edited is None
 
 
-def test_parse_slot_checksums_real_capture():
-    """Object 14 decodes to 128 slot→crc32 entries (spec 06).
-
-    Real capture from POD Go (captures/spec02_obj14.bin): key 104 = array of
-    maps {slot: u32}. This is the cheap comparand for edited detection.
-    """
-    buf = (Path(__file__).parent / "fixtures" / "spec02_obj14.bin").read_bytes()
-    sums = preset.parse_slot_checksums(buf)
-    assert len(sums) == 128
-    assert set(sums) == set(range(128))
-    # slots with a preset carry a u32; empty ones arrive as None.
-    assert all(v is None or 0 <= v <= 0xFFFFFFFF for v in sums.values())
-    assert sums[0] == 2580378960  # first slot in the capture
-    assert sums[119] is None      # empty slot in the capture
-
-
-def test_parse_slot_checksums_tolera_basura():
-    import msgpack
-
-    buf = msgpack.packb({102: 1, 103: 0, 104: [{0: 111}, "x", {1: 2, 3: 4}, {5: 6}]})
-    assert preset.parse_slot_checksums(buf) == {0: 111, 5: 6}

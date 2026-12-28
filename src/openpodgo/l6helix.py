@@ -241,57 +241,6 @@ def parse_blob(blob: bytes) -> Preset:
     return parse_body(body)
 
 
-def _normalize(value):
-    """Canonical form of a body value for comparing two blobs.
-
-    Stabilizes map key order and collapses float representation to float32
-    precision (all wire data is f32; on re-serialization, the same value
-    may appear with different repr). This way comparison does not flag
-    "edited" from ordering/encoding noise, only from real content changes.
-    """
-    if isinstance(value, dict):
-        return {k: _normalize(value[k]) for k in sorted(value, key=repr)}
-    if isinstance(value, (list, tuple)):
-        return [_normalize(v) for v in value]
-    if isinstance(value, float):
-        return struct.unpack("<f", struct.pack("<f", value))[0]
-    if isinstance(value, bytes):
-        return value.rstrip(b"\x00")
-    return value
-
-
-def blobs_equal_normalized(a: bytes, b: bytes) -> bool:
-    """Do two l6-helix blobs represent the SAME preset, after normalization?
-
-    Compares decoded MessagePack bodies with stable key order and float
-    precision f32 (see `_normalize`); ignores the container's offset table
-    (it is derived from the body) and string padding. Falls back to raw
-    byte equality on unreadable blobs.
-
-    STATUS (spec 06, Task 1) — PRIMITIVE PREPARED, not yet connected. It
-    is the fallback of the "compare active blob vs stored blob" path in
-    edited detection (`device.PodGo.active_preset_is_edited`). Not
-    connectable today because there is no vendor object that reads the
-    complete blob of a STORED slot without recall (recall would reset the
-    "●"); so that detection goes through the object 14 seal, not blobs.
-    Will be connected when the RE item "read stored blob of a slot without
-    recall" is closed. See docs/specs/06-lab-notes.md.
-
-    NOTE: which blob fields are volatile at runtime (timestamps? seals?)
-    can only be confirmed with the pedal — see docs/specs/06-lab-notes.md.
-    """
-    if a == b:
-        return True
-    try:
-        _, body_a = split_container(a)
-        _, body_b = split_container(b)
-        da = msgpack.unpackb(body_a, raw=False, strict_map_key=False)
-        db = msgpack.unpackb(body_b, raw=False, strict_map_key=False)
-    except Exception:
-        return a == b
-    return _normalize(da) == _normalize(db)
-
-
 def parse_body(body: dict) -> Preset:
     """Build a `Preset` from the already-decoded body (mutable)."""
     chain: list[Block | None] = []

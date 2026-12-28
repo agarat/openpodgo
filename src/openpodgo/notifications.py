@@ -27,6 +27,8 @@ from collections.abc import Callable
 import msgpack
 from PySide6.QtCore import QThread, Signal
 
+from .usb_transport import DeviceGoneError
+
 log = logging.getLogger(__name__)
 
 #: Device event channel (src → dst, little-endian in the packet).
@@ -37,7 +39,7 @@ NOTIF_DST = 0x1002
 OP_PRESET_SAVED = 4       # {107: setlist, 108: slot}
 OP_PRESET_LOADED = 8      # {107: setlist, 108: slot}
 OP_PRESET_NAME = 6        # {107: setlist, 108: slot, 109: name}
-OP_TEMPO = 22             # {118: param_id, 119: value}
+OP_GLOBAL = 22            # a global setting: {118: id, 119: value}
 OP_SET_PARAM = 30         # {98: block, 28: param, 26: 0, 29: True, 119: value}
 OP_BYPASS = 39            # {98: block, 28: param}  (toggle, sin valor)
 OP_BLOCK_STATE = 49       # {98: block, 59: enabled}  (ABSOLUTE block state)
@@ -51,6 +53,9 @@ OP_FS_ASSIGN = 31         # bypass assignment changed: {98: block, 70: fs, 79: e
 OP_CTRL_ASSIGN = 34       # controller changed: {74: ctrl, 98: block, 72: min, 73: max, ...}
 #: 31 and 34 are emitted by the pedal (also as an echo of our op 21) when a
 #: footswitch/controller assignment changes; the consumer re-reads the preset.
+
+#: Id of the tempo among the global settings (28 is the active slot).
+GLOBAL_TEMPO = 16
 
 #: Candidate offsets of the MessagePack body within the vendor packet.
 _BODY_OFFSETS = (24, 16, 20)
@@ -187,11 +192,8 @@ def parse_notification(raw: bytes) -> dict | None:
             "slot": inner.get(108),
             "name": name.rstrip("\x00"),
         }}
-    if opcode == OP_TEMPO:
-        return {"type": "tempo", "data": {
-            "param_id": inner.get(118),
-            "value": inner.get(119),
-        }}
+    if opcode == OP_GLOBAL and inner.get(118) == GLOBAL_TEMPO:
+        return {"type": "tempo", "data": {"value": inner.get(119)}}
 
     log.info("Notification with unknown opcode=%s body=%s", opcode, body)
     return None
@@ -209,6 +211,7 @@ class NotificationReader(QThread):
     """
 
     event = Signal(dict)  # parsed notification → main thread
+    lost = Signal()  # the pedal is gone; the thread ends
 
     #: Pause between polls when no event was received (ms). Keeps detection
     #: latency low without saturating the endpoint.
@@ -221,14 +224,21 @@ class NotificationReader(QThread):
         self._stopped = threading.Event()
 
     def run(self) -> None:
+        last_error = None
         while not self._stopped.is_set():
             self._allowed.wait()
             if self._stopped.is_set():
                 break
             try:
                 frames = self._poll_fn()
-            except Exception:  # noqa: BLE001 — a poll failure must not kill the thread
-                log.exception("event channel poll failed")
+            except DeviceGoneError as exc:
+                log.warning("pedal disconnected: %s", exc)
+                self.lost.emit()
+                return
+            except Exception as exc:  # noqa: BLE001 — a poll failure must not kill the thread
+                if str(exc) != last_error:
+                    log.warning("event channel poll failed: %s", exc)
+                last_error = str(exc)
                 frames = []
             if not frames:
                 self.msleep(self.POLL_INTERVAL_MS)

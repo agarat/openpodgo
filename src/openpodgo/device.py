@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import time
-import zlib
 
 from . import l6helix
 from . import packets
@@ -20,25 +19,13 @@ from .usb_transport import DeviceInfo, UsbTransport
 
 log = logging.getLogger(__name__)
 
-#: Is the object 14 checksum formula CONFIRMED live?
-#:
-#: Object 14 carries a u32 per slot (the stored content "seal"). To
-#: detect edited we compare that seal with the active blob's (object 22).
-#: The problem is that we DON'T know what algorithm/region the pedal uses
-#: for that u32: offline, `zlib.crc32` over the object 22 blob (raw,
-#: body-only, reconstructed with build_blob) does NOT match ANY of the 120
-#: non-empty slots in `captures/spec02_obj14.bin` (Finding A of the
-#: review). In other words, crc32-over-blob is RULED OUT as the object 14
-#: formula.
-#:
-#: While this is False, `active_preset_is_edited` does NOT risk a false
-#: positive: it returns False (never shows a spurious "●") and logs that
-#: detection is pending RE on live. The day the pedal capture reveals the
-#: real formula (algorithm/seed/region), `_blob_crc_for_obj14` is adjusted
-#: and this constant is set to True to enable the comparison.
-#:
-#: See docs/specs/06-lab-notes.md ("Finding A" and "What remains to capture").
-_OBJ14_CRC_CONFIRMED = False
+#: Events (body key 105) that end a background operation.
+EVENT_PRESET_LOADED = 8
+EVENT_FINISHED = 20
+EVENT_CHAIN = 21
+#: What the pedal echoes while it applies a chain dump: chain changed and
+#: footswitch/controller assignment changed.
+CHAIN_ECHOES = frozenset({EVENT_FINISHED, EVENT_CHAIN, 31, 34})
 
 _tx_counter = 1000
 
@@ -54,27 +41,6 @@ def _write_ok(resp: bytes) -> bool:
     if isinstance(body, dict):
         return body.get(103) == 0
     return False
-
-
-def _blob_crc_for_obj14(active_blob: bytes) -> int:
-    """Active blob seal in the object 14 format (HYPOTHESIS, not confirmed).
-
-    Currently implements ``zlib.crc32`` over the raw object 22 blob.
-    WARNING: this formula is RULED OUT offline (Finding A: does not match
-    any slot in `captures/spec02_obj14.bin`); kept as the single point to
-    fix when the live pedal capture reveals the real algorithm/seed/region.
-    Only used when `_OBJ14_CRC_CONFIRMED` is True. See docs/specs/06-lab-notes.md.
-    """
-    return zlib.crc32(active_blob) & 0xFFFFFFFF
-
-
-def _crc_says_edited(active_blob: bytes, stored_crc: int) -> bool:
-    """PURE comparison helper: does the active blob seal differ from the stored one?
-
-    Isolated from USB so it can be tested directly. Only reliable when
-    `_OBJ14_CRC_CONFIRMED` is True (see `_blob_crc_for_obj14`).
-    """
-    return _blob_crc_for_obj14(active_blob) != stored_crc
 
 
 def _chain_write_ok(resp: bytes) -> bool:
@@ -130,9 +96,15 @@ class PodGo:
         stream — and is refused (e.g. "the pedal did not select block N" errors).
         The lock is reentrant, so the nested `request()`/`handshake()` calls
         inside take it again on the same thread.
+
+        The pedal drops the other channels after ~4 s without hearing from
+        them, so a series of reads (a setlist export) feeds them in between.
         """
         with self._transport.lock:
-            return fn()
+            result = fn()
+            if self._event_session is not None:
+                self._held_events += self._poll_channels()
+            return result
 
     def list_setlists(self) -> list[str]:
         """Names of the pedal setlists (e.g. ["Factory", "User"]).
@@ -179,59 +151,12 @@ class PodGo:
         self._require_session()
         return self._exclusive(lambda: preset.read_active_preset(self._session))
 
-    def active_preset_is_edited(self) -> bool:
-        """Is the active preset edited-unsaved (the pedal's "●")?
-
-        DETECTION BY COMPARISON, encapsulated here to avoid leaking logic to
-        the UI (spec 06, Task 1). The architecturally correct path is object
-        14 (per-slot fingerprint): compare the stored seal of the active slot
-        with the active blob's seal (object 22). We CANNOT compare blob vs
-        stored blob because there is no vendor object that reads the complete
-        blob of a STORED slot without recall (recall would reset the "●"
-        state); see the object map in docs/specs/02-lab-notes.md. That's why
-        object 14 is the comparison path, not `l6helix.blobs_equal_normalized`
-        (that stays as a primitive prepared for the day a slot read exists).
-
-        BEING HONEST — the object 14 formula is NOT confirmed:
-        `zlib.crc32` over the object 22 blob does not match any slot in the
-        captures (Finding A; see docs/specs/06-lab-notes.md). While
-        `_OBJ14_CRC_CONFIRMED` is False this method does NOT risk a false
-        positive: it always returns False (never shows a spurious "●") and
-        logs a message. The crc-vs-object-14 comparison is implemented but
-        GATED behind that constant; the day the live capture reveals the
-        algorithm, `_blob_crc_for_obj14` is adjusted and the constant set
-        to True.
-
-        Does not change the pedal's active preset (does NOT call change_preset).
-        Same pattern as specs 03/05: API ready, wiring marked pending.
-        """
-        session = self._require_session()
-        if not _OBJ14_CRC_CONFIRMED:
-            # Without the confirmed object 14 formula, any crc comparison
-            # would yield confidently wrong false positives (Finding A).
-            # Conservative: treat as NOT edited (never a spurious "●") without
-            # spending USB reads.
-            log.info(
-                "active_preset_is_edited: detection pending live RE of the "
-                "object 14 formula (Finding A); returning conservative False"
-            )
-            return False
-        state = preset.read_active_state(session)
-        checksums = preset.read_slot_checksums(session, setlist=state.setlist)
-        active_blob = l6helix.extract_blob(
-            preset.read_object(session, preset.OBJ_ACTIVE_PRESET)
+    def read_preset(self, setlist: int, slot: int) -> l6helix.Preset | None:
+        """Content of a stored preset, without loading it (None if empty)."""
+        self._require_session()
+        return self._exclusive(
+            lambda: preset.read_stored_preset(self._session, setlist, slot)
         )
-        stored = checksums.get(state.slot)
-        if stored is None:
-            # Slot without seal in the table: cannot compare (and there is no
-            # stored blob read without recall). Conservative: not edited.
-            log.info(
-                "active_preset_is_edited: slot %d has no seal in object 14; "
-                "returning conservative False",
-                state.slot,
-            )
-            return False
-        return _crc_says_edited(active_blob, stored)
 
     def disconnect(self) -> None:
         self._write_session = None
@@ -266,12 +191,16 @@ class PodGo:
         if not lock.acquire(blocking=False):
             return []
         try:
-            if self._write_session is not None:
-                self._write_session.keepalive()
             held, self._held_events = self._held_events, []
-            return held + session.poll()
+            return held + self._poll_channels()
         finally:
             lock.release()
+
+    def _poll_channels(self) -> list[bytes]:
+        """Keep the write and event channels alive; the events received."""
+        if self._write_session is not None:
+            self._write_session.keepalive()
+        return self._event_session.poll()
 
     def _require_session(self) -> Session:
         if not self.connected:
@@ -287,16 +216,25 @@ class PodGo:
         log.info("Write channel opened (src=0x1080, dst=0x03ED)")
 
     def change_preset(self, setlist: int, slot: int) -> bool:
-        """Switch to another preset (op 20, write channel).
+        """Switch to another preset (op 20) and wait until it is loaded.
 
-        The pedal answers ``103: 1`` (accepted, in progress); the preset is
-        loaded a moment later. RE from a POD Go Edit 2.50 capture.
+        The pedal answers ``103: 1`` (accepted, in progress) and reports the
+        loaded preset with an event ~15 ms later. RE from POD Go Edit 2.50.
         """
-        ws = self._require_write_session()
-        resp = ws.send_write(
-            {102: _write_tx_id(), 100: 20, 101: {107: setlist, 108: slot}}
-        )
-        return _chain_write_ok(resp)
+        if not self._write_command(
+            lambda: {102: _write_tx_id(), 100: 20,
+                     101: {107: setlist, 108: slot}},
+            f"change_preset({setlist}, {slot})",
+            _chain_write_ok,
+        ):
+            return False
+        if self._event_session is not None:
+            self._wait_event(
+                lambda body: 0 if body.get(105) == EVENT_PRESET_LOADED
+                and ((body.get(106) or {}).get(106) or {}).get(108) == slot
+                else None
+            )
+        return True
 
     def set_snapshot(self, idx: int) -> bool:
         """Switch to snapshot idx (0-3)."""
@@ -305,7 +243,16 @@ class PodGo:
             f"set_snapshot({idx})",
         )
 
-    def _write_command(self, build, label: str) -> bool:
+    def set_bypass(self, block_index: int, enabled: bool) -> bool:
+        """Turn a block on/off (op 41). The pedal also records it in the
+        current snapshot and in the block's footswitch."""
+        return self._write_command(
+            lambda: {102: _write_tx_id(), 100: 41,
+                     101: {98: block_index, 59: bool(enabled)}},
+            f"set_bypass({block_index}, {enabled})",
+        )
+
+    def _write_command(self, build, label: str, accepted=_write_ok) -> bool:
         """Send one write command, retrying it once if the pedal refuses it.
 
         A refused command is resent once on a fresh write channel: that
@@ -317,7 +264,7 @@ class PodGo:
         for attempt in range(2):
             ws = self._require_write_session()
             resp = ws.send_write(build())
-            if _write_ok(resp):
+            if accepted(resp):
                 if attempt:
                     log.info("%s → True (attempt %d)", label, attempt + 1)
                 return True
@@ -373,25 +320,15 @@ class PodGo:
         25: wire_id, 26: -1}}}``. The pedal loads the model with its defaults
         and notifies the change (op 49/31 with 79=True) via the event channel.
 
-        Retries once with forced reconnect if the ACK fails.
+        The pedal drops the parameter assignments of the block. A refusal is
+        retried once (see `_write_command`).
         """
-        for attempt in range(2):
-            ws = self._require_write_session()
-            resp = ws.send_write(
-                {102: _write_tx_id(), 100: 40,
-                 101: {98: block_index,
-                       100: {23: no_snapshot_bypass, 25: wire_id, 26: -1}}}
-            )
-            ok = _write_ok(resp)
-            if ok:
-                log.info("set_model(blk=%d, wire_id=%d) → True", block_index, wire_id)
-                return True
-            log.warning("set_model(blk=%d, wire_id=%d) → attempt %d failed",
-                        block_index, wire_id, attempt + 1)
-            self._read_since_write = True  # force reconnect on retry
-        log.warning("set_model(blk=%d, wire_id=%d) → False (after retry)",
-                    block_index, wire_id)
-        return False
+        return self._write_command(
+            lambda: {102: _write_tx_id(), 100: 40,
+                     101: {98: block_index,
+                           100: {23: no_snapshot_bypass, 25: wire_id, 26: -1}}},
+            f"set_model(blk={block_index}, wire_id={wire_id})",
+        )
 
     def write_chain_blob(self, blob: bytes) -> bool:
         """Dump the full chain to the pedal (op 21) — structural editing.
@@ -425,30 +362,61 @@ class PodGo:
     #: How long to wait for the pedal to finish a background operation. It
     #: takes ~0.5 s for a chain dump.
     APPLY_TIMEOUT_S = 2.0
+    #: And then for the end of its echoes, which do not always come.
+    ECHO_TIMEOUT_S = 0.5
 
     def _wait_applied(self, tx_id: int) -> bool:
-        """Wait until the pedal reports that it finished operation `tx_id`.
+        """Wait until the pedal has applied the chain dump `tx_id`.
 
-        The report is an event, ``{105: 20, 106: {102: tx_id, 103: status}}``.
-        The other events that arrive meanwhile are kept for `poll_event`.
-        Without the event channel (or a report) it waits the whole timeout and
-        gives the operation as done: the pedal had accepted it.
+        It reports the end with ``{105: 20, 106: {102: tx_id, 103: status}}``
+        and echoes the dump as a burst of assignment events closed by a chain
+        event, before the report, ~0.2 s after it or never. They are dropped:
+        the caller already has that state. Without the event channel (or a
+        report) it waits the whole timeout and gives the operation as done: the
+        pedal had accepted it.
+        """
+        if self._event_session is None:
+            time.sleep(self.APPLY_TIMEOUT_S)
+            return True
+        status = None
+        echoed = False
+
+        def left(body: dict) -> float | None:
+            nonlocal status, echoed
+            data = body.get(106)
+            if body.get(105) == EVENT_CHAIN:
+                echoed = True
+            elif (body.get(105) == EVENT_FINISHED and isinstance(data, dict)
+                    and data.get(102) == tx_id):
+                status = data.get(103)
+                return 0 if echoed or status else self.ECHO_TIMEOUT_S
+            return 0 if echoed and status is not None else None
+
+        self._wait_event(left, CHAIN_ECHOES)
+        return not status
+
+    def _wait_event(self, left, echoes=frozenset()) -> None:
+        """Read events until `left(body)` says so, or the timeout.
+
+        `left` returns the seconds still to wait after that event (0: done), or
+        None if it changes nothing. The other events are kept for `poll_event`,
+        except the `echoes` opcodes.
         """
         deadline = time.monotonic() + self.APPLY_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if self._event_session is None:
-                time.sleep(self.APPLY_TIMEOUT_S)
-                return True
+        seconds = None
+        while seconds != 0 and time.monotonic() < deadline:
             with self._transport.lock:
                 frames = self._event_session.poll()
-                self._held_events += frames
             for frame in frames:
                 body = packets.decode_event_body(frame)
-                report = body.get(106) if body.get(105) == 20 else None
-                if isinstance(report, dict) and report.get(102) == tx_id:
-                    return report.get(103) == 0
-        log.warning("the pedal did not report the end of operation %d", tx_id)
-        return True
+                more = left(body) if seconds != 0 else None
+                if more is not None:
+                    seconds = more
+                    deadline = time.monotonic() + seconds
+                elif seconds == 0 or body.get(105) not in echoes:
+                    self._held_events.append(frame)
+        if seconds is None:
+            log.warning("the pedal did not report the end of the operation")
 
     def save_preset(self, setlist: int, slot: int, name: str) -> bool:
         """Save the edit buffer to the indicated slot.

@@ -187,7 +187,7 @@ def test_chain_write_waits_for_the_pedal_and_keeps_the_events(status, expected):
 
     pod = device.PodGo()
     sent = []
-    changed = _event({105: 21, 106: None})
+    changed = _event({105: 30, 106: {98: 1, 28: 0, 119: 0.5}})  # a knob
     pending = []
 
     def chunked(payload):
@@ -195,6 +195,7 @@ def test_chain_write_waits_for_the_pedal_and_keeps_the_events(status, expected):
         pending[:] = [[], [changed], [
             _event({105: 20, 106: {102: payload[102] - 1, 103: 0}}),  # another
             _event({105: 20, 106: {102: payload[102], 103: status}}),
+            *([_event({105: 21, 106: None})] if status == 0 else []),
         ]]
         return _framed_echo({102: payload[102], 103: 1, 104: None})
 
