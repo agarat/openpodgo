@@ -2,6 +2,7 @@
 right; without a pedal there is no error modal (offline state + Reconnect)."""
 
 import os
+import time
 import types
 
 import pytest
@@ -299,3 +300,118 @@ def test_seleccion_durante_un_read_queda_pendiente(app):
 
     win._flush_pending_block_select()
     assert device.selected == [ed.block_index(slot)]
+
+
+def test_quit_shortcut_is_bound_once(app):
+    # Qt fires neither action when two shortcuts in a window share a key.
+    from PySide6.QtGui import QAction, QKeySequence, QShortcut
+    win = _window(app)
+    quit_key = QKeySequence("Ctrl+Q")
+    bound = [a for a in win.findChildren(QAction) if quit_key in a.shortcuts()]
+    bound += [s for s in win.findChildren(QShortcut) if s.key() == quit_key]
+    assert len(bound) == 1
+
+
+def test_font_scale_env(app, monkeypatch):
+    from openpodgo.ui.theme import apply_dark_theme
+    for value, size in (("2", "26px"), ("bogus", "13px")):
+        monkeypatch.setenv("PODGO_FONT_SCALE", value)
+        apply_dark_theme(app)
+        assert f"color: #e6e6e6; font-size: {size}" in app.styleSheet()
+    monkeypatch.delenv("PODGO_FONT_SCALE")
+    apply_dark_theme(app)
+
+
+class _FakePedal:
+    """Pedal + MIDI: slot 1 never loads, slot 2 has a model with no .pgp mapping."""
+
+    connected = True
+
+    def __init__(self):
+        self.slot = 3
+        self.pre = l6helix.parse_blob(
+            l6helix.extract_blob((CAPS / "spec02_knob.bin").read_bytes())
+        )
+
+    def recall(self, _setlist, slot):
+        if slot != 1:
+            self.slot = slot
+
+    def active_state(self):
+        return types.SimpleNamespace(setlist=0, slot=self.slot, name=f"A/B {self.slot}")
+
+    def active_preset(self):
+        return self.pre
+
+
+def test_read_setlist_reports_unreadable_slots_and_returns_home(app, monkeypatch):
+    from openpodgo.ui import main_window
+    monkeypatch.setattr(main_window, "RECALL_SETTLE_S", 0)
+    win = _window(app)
+    win.device = win.midi = pedal = _FakePedal()
+    to_pgp = editor.PresetEditor.to_pgp
+
+    def fake_to_pgp(self, name):
+        if name == "A/B 2":
+            raise editor.UnknownModelError("looper")
+        return to_pgp(self, name)
+
+    monkeypatch.setattr(editor.PresetEditor, "to_pgp", fake_to_pgp)
+    presets, skipped = win._read_setlist(0, 4, lambda: False)
+    assert [text for text, _name, _pgp in presets] == ["01A", "01D"]
+    assert [s[:3] for s in skipped] == ["01B", "01C"]
+    assert pedal.slot == 3  # back on the preset the user had loaded
+    win.device = main_window.PodGo()  # closing the window must not touch the fake
+
+
+def test_save_presets_zip_names_and_content(tmp_path):
+    import json
+    import zipfile
+    from openpodgo.preset import save_presets_zip
+    path = tmp_path / "x.zip"
+    save_presets_zip([("01A", "A/B: ñ", {"k": "ñ"}), ("01B", "A/B: ñ", {"k": 2})], path)
+    with zipfile.ZipFile(path) as zf:
+        assert zf.namelist() == ["01A A_B_ ñ.pgp", "01B A_B_ ñ.pgp"]
+        assert json.loads(zf.read("01A A_B_ ñ.pgp")) == {"k": "ñ"}
+
+
+def test_save_presets_zip_failure_keeps_the_previous_file(tmp_path, monkeypatch):
+    import zipfile
+    from openpodgo.preset import save_presets_zip
+    path = tmp_path / "x.zip"
+    path.write_bytes(b"previous")
+
+    def disk_full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", disk_full)
+    with pytest.raises(OSError):
+        save_presets_zip([("01A", "x", {})], path)
+    assert path.read_bytes() == b"previous"
+    assert [p.name for p in tmp_path.iterdir()] == ["x.zip"]
+
+
+def test_export_zip_write_error_is_not_a_disconnection(app, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from openpodgo.ui import main_window
+    monkeypatch.setattr(main_window, "RECALL_SETTLE_S", 0)
+    win = _window(app)
+    win.device = win.midi = _FakePedal()
+    win.setlists = ["User"]
+    win.librarian.set_setlists(["User"], 0)
+    win.librarian.list.addItem("01A")
+    monkeypatch.setattr(win, "_open_editor", lambda: None)
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *a, **k: ("/nonexistent/x.zip", "")
+    )
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
+    win._export_setlist_zip()
+    for _ in range(500):
+        app.processEvents()
+        if warnings and not win._workers:
+            break
+        time.sleep(0.01)
+    assert warnings and "Could not write the file" in warnings[0]
+    assert win.librarian.list.count() == 1  # not switched to offline
+    win.device = main_window.PodGo()

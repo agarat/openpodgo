@@ -10,23 +10,28 @@ pedal actually changed before re-reading the active preset.
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from pathlib import Path
 
-from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QSplitter,
     QStatusBar,
 )
 
 from .. import platform_support
 from ..device import PodGo
-from ..editor import PresetEditor
+from ..editor import PresetEditor, UnknownModelError
 from ..midi import MidiError, MidiOut
 from ..notifications import NotificationReader
+from ..preset import save_presets_zip
 from .editor import EditorView
 from .librarian import LibrarianPanel
 from .theme import apply_dark_theme
@@ -57,6 +62,8 @@ class Worker(QThread):
 
 
 class MainWindow(QMainWindow):
+    _export_progress = Signal(int, str)  # presets done, current slot
+
     def __init__(self, autoconnect: bool = True) -> None:
         super().__init__()
         self.setWindowTitle("openpodgo")
@@ -141,10 +148,14 @@ class MainWindow(QMainWindow):
         act_export = QAction("&Export preset…", self)
         act_export.triggered.connect(self._export_preset)
         file_menu.addAction(act_export)
+        act_export_zip = QAction("Export setlist as .&zip…", self)
+        act_export_zip.triggered.connect(self._export_setlist_zip)
+        file_menu.addAction(act_export_zip)
         file_menu.addSeparator()
         act_quit = QAction("&Quit", self)
         # QuitRole moves this item into the application menu on macOS.
         act_quit.setMenuRole(QAction.QuitRole)
+        act_quit.setShortcut(QKeySequence("Ctrl+Q"))
         act_quit.triggered.connect(self.close)
         file_menu.addAction(act_quit)
 
@@ -348,13 +359,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Loading preset on the pedal…")
 
         def job():
-            self.midi.recall(setlist, position)
-            state = None
-            for _ in range(RECALL_RETRIES):
-                time.sleep(RECALL_SETTLE_S)
-                state = self.device.active_state()
-                if state.slot == position:
-                    break
+            state = self._recall_and_wait(setlist, position)
             # A just-RECALLed preset is clean by definition (the pedal just
             # loaded it from storage): edited=False, without paying an extra USB
             # round-trip with active_preset_is_edited().
@@ -531,6 +536,111 @@ class MainWindow(QMainWindow):
     def _export_preset(self) -> None:
         """Export .pgp from the File menu."""
         self.editor_view._export_dialog()
+
+    def _recall_and_wait(self, setlist: int, slot: int):
+        """Recall a preset and wait until the pedal reports it (worker thread)."""
+        self.midi.recall(setlist, slot)
+        state = None
+        for _ in range(RECALL_RETRIES):
+            time.sleep(RECALL_SETTLE_S)
+            state = self.device.active_state()
+            if state.slot == slot:
+                break
+        return state
+
+    def _read_setlist(self, setlist: int, count: int, cancelled) -> tuple[list, list]:
+        """Read `count` presets as .pgp: ([(slot text, name, pgp)], [skipped]).
+
+        A slot that cannot be read is reported, never replaced by a blank one.
+        """
+        home = self.device.active_state()
+        presets, skipped = [], []
+        try:
+            for slot in range(count):
+                if cancelled():
+                    break
+                text = self._slot_text(slot)
+                self._export_progress.emit(slot, text)
+                state = self._recall_and_wait(setlist, slot)
+                if (state.setlist, state.slot) != (setlist, slot):
+                    skipped.append(f"{text}: the pedal did not load it")
+                    continue
+                try:
+                    pgp = PresetEditor(self.device.active_preset()).to_pgp(state.name)
+                except UnknownModelError as exc:
+                    skipped.append(f"{text} {state.name}: {exc}")
+                    continue
+                presets.append((text, state.name, pgp))
+        finally:
+            self._recall_and_wait(home.setlist, home.slot)
+        return presets, skipped
+
+    def _export_setlist_zip(self) -> None:
+        """Export every preset of the current setlist to a .zip of .pgp files."""
+        if self._workers:
+            return
+        count = self.librarian.list.count()
+        if self.midi is None or not count:
+            self.statusBar().showMessage("Exporting a setlist needs the pedal and MIDI")
+            return
+        # Reading a preset means loading it on the pedal: unsaved edits are lost.
+        if self.editor_view.modified and not self._confirm_discard():
+            return
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Export setlist", f"{self.setlists[self.current_setlist]}.zip",
+            "Zip archive (*.zip)",
+        )
+        if not path:
+            return
+        setlist = self.current_setlist
+        cancel = threading.Event()
+        progress = QProgressDialog("Reading presets…", "Cancel", 0, count, self)
+        progress.setWindowTitle("Export setlist")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.canceled.connect(cancel.set)
+
+        def on_progress(done: int, text: str) -> None:
+            progress.setValue(done)
+            progress.setLabelText(f"Reading {text}…")
+
+        def job():
+            presets, skipped = self._read_setlist(setlist, count, cancel.is_set)
+            error = None
+            if not cancel.is_set():
+                try:
+                    save_presets_zip(presets, path)
+                except OSError as exc:  # disk problem, not a lost pedal
+                    error = exc
+            return presets, skipped, error
+
+        def on_done(result) -> None:
+            presets, skipped, error = result
+            if cancel.is_set():
+                self._status("Export cancelled")
+                return
+            if error is not None:
+                QMessageBox.warning(
+                    self, "Export setlist", f"Could not write the file:\n{error}"
+                )
+                return
+            text = f"{len(presets)} presets exported to {Path(path).name}."
+            if skipped:
+                text += f"\n\n{len(skipped)} NOT exported:\n" + "\n".join(skipped)
+            show = QMessageBox.warning if skipped else QMessageBox.information
+            show(self, "Export setlist", text)
+
+        def on_finished() -> None:
+            self._export_progress.disconnect(on_progress)
+            progress.canceled.disconnect(cancel.set)
+            progress.close()
+            progress.deleteLater()
+            self._open_editor()  # the pedal reloaded the preset, without unsaved edits
+
+        self._export_progress.connect(on_progress)
+        progress.show()
+        self._run(job, on_done).finished.connect(on_finished)
 
     # --- writing to the pedal ---
 
@@ -763,7 +873,7 @@ class MainWindow(QMainWindow):
             midi_txt = f"MIDI {self.midi.port} ({self.midi.backend.name})"
         self.statusBar().showMessage(f"{self._info}  ·  {tail}  ·  {midi_txt}")
 
-    def _run(self, fn, on_done) -> None:
+    def _run(self, fn, on_done) -> Worker:
         # The reader shares the USB: it is paused while a Worker runs and
         # resumed when it finishes (finished fires on success and on failure).
         if self._notification_reader is not None:
@@ -784,6 +894,7 @@ class MainWindow(QMainWindow):
         worker.finished.connect(_cleanup)
         self._workers.add(worker)
         worker.start()
+        return worker
 
     def closeEvent(self, event) -> None:
         # Do not let a worker's cleanup flush a queued write during teardown.
@@ -803,6 +914,7 @@ class MainWindow(QMainWindow):
 
 def run() -> int:
     import os
+    import signal
     level = os.environ.get("PODGO_LOGLEVEL", "INFO").upper()
     logging.basicConfig(
         level=getattr(logging, level, logging.INFO),
@@ -812,7 +924,11 @@ def run() -> int:
     # macOS menu bar, QMessageBox parents).
     QApplication.setApplicationName("openpodgo")
     QApplication.setApplicationDisplayName("openpodgo")
+    # Enable terminal Ctrl+C (SIGINT) to terminate process immediately
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
     app = QApplication.instance() or QApplication([])
+
     apply_dark_theme(app)
     win = MainWindow()
     win.show()
