@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -129,6 +130,10 @@ class UsbTransport:
         #: operation can hold the lock for its whole request→response sequence
         #: and still call `request()` internally.
         self._lock = threading.RLock()
+        #: Event channel data frames, whoever read them: the IN endpoint is
+        #: shared, so a write or a preset read also picks up events. They wait
+        #: here for `EventSession.poll` instead of being lost.
+        self.events: deque[bytes] = deque()
 
     @property
     def info(self) -> DeviceInfo | None:
@@ -222,9 +227,9 @@ class UsbTransport:
         drained = 0
         while True:
             try:
-                self._dev.read(self._info.ep_in, READ_BUFFER, timeout=timeout_ms)
+                self.read(timeout_ms)
                 drained += 1
-            except usb.core.USBError:
+            except TransportError:
                 break
         if drained:
             log.debug("drained %d residual packets", drained)
@@ -240,10 +245,14 @@ class UsbTransport:
     def read(self, timeout_ms: int = OP_TIMEOUT_MS) -> bytes:
         """Reads a packet from the bulk IN endpoint."""
         try:
-            arr = self._dev.read(self._info.ep_in, READ_BUFFER, timeout=timeout_ms)
-            return bytes(arr)
+            data = bytes(
+                self._dev.read(self._info.ep_in, READ_BUFFER, timeout=timeout_ms)
+            )
         except usb.core.USBError as exc:
             raise TransportError(f"bulk read failure: {exc}") from exc
+        if len(data) > 16 and data[4:6] == b"\xf0\x03" and data[11] == 0x04:
+            self.events.append(data)
+        return data
 
     def request(self, data: bytes, timeout_ms: int = OP_TIMEOUT_MS) -> bytes:
         """CHANNEL-FILTERED request->response pattern.

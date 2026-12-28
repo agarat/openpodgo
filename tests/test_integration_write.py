@@ -188,7 +188,7 @@ def test_write_session_handshake_initializes_cursor():
 
 def test_write_session_send_write_drains_and_returns_echo():
     """send_write sends ONE command at the current cursor, advances the cursor by the
-    request footprint, and drains all responses returning the framed echo
+    size of the reply, and drains all responses returning the framed echo
     (the one carrying the status)."""
     t = MockTransport()
     ack = b"\x00" * 16
@@ -203,8 +203,8 @@ def test_write_session_send_write_drains_and_returns_echo():
     assert t.sent[0][11] == 0x04       # cmd set_param
     assert t.sent[0][12:16] == (0x105B).to_bytes(4, "little")  # al cursor actual
     assert resp == echo                # returns the framed echo, not the acks
-    body_len = int.from_bytes(t.sent[0][20:22], "little")
-    assert ws.cursor == 0x105B + 8 + body_len   # cursor advanced by the footprint
+    body_len = int.from_bytes(echo[20:22], "little")
+    assert ws.cursor == 0x105B + 8 + body_len   # cursor advanced by the reply
 
 
 # --- write packet construction ---
@@ -474,42 +474,43 @@ def test_send_write_without_echo_drains_until_the_timeout():
     assert t.reads == 3  # the two acks + the read that times out
 
 
-# --- refused writes must resync the stream cursor (spec 14) ---
+# --- the write channel cursor counts what the pedal sends (spec 14) ---
 
 
 def _refused_resp() -> bytes:
     return _write_resp_from({102: 1001, 103: 255, 104: {111: -3}})
 
 
-def test_refused_write_is_resent_at_the_rewound_cursor():
-    """A refused command does not advance the pedal's cursor, so the retry must
-    use the SAME cursor (idempotent) instead of the advanced one — otherwise
-    every later write is mispositioned ("the pedal did not select block N")."""
-    pod, t = _make_pod_with_mock()
-    t.responses = [
-        b"\x00" * 16, _refused_resp(), b"\x00" * 16,
-        b"\x00" * 16, _ok_resp(), b"\x00" * 16,
-    ]
+def test_cursor_advances_by_the_reply_not_by_the_request():
+    """Captured live: `select_block` sends 19 bytes and gets 17. Counting the
+    request made the pedal refuse the command after every selection."""
+    t = ScriptedTransport([_echo(4242)])
+    ws = WriteSession(t)
+    ws._cursor = 0x105B
 
+    echo = ws.send_write({102: 4242, 100: 78, 101: {98: 6, 1: "longer request"}})
+
+    assert ws.cursor == 0x105B + 8 + int.from_bytes(echo[20:22], "little")
+
+
+def test_refused_write_is_retried_once_on_a_fresh_channel():
+    pod, t = _make_pod_with_mock()
+    connects = []
+
+    def reconnect():
+        connects.append(1)
+        pod._read_since_write = False
+
+    pod.write_connect = reconnect
+    ack = b"\x00" * 16
+    refused = [ack, _refused_resp(), ack]
+    t.responses = refused + [ack, _ok_resp(), ack]
     assert pod.select_block(6) is True
+    assert len(t.sent) == 2 and connects == [1]
 
-    assert len(t.sent) == 2
-    first, second = t.sent
-    assert first[12:16] == second[12:16]          # same stream cursor
-    assert packets.decode_open_body(first)[100] == 78
-    assert packets.decode_open_body(second)[100] == 78
-    assert packets.decode_open_body(second)[101] == {98: 6}
-
-
-def test_write_gives_up_after_three_refusals():
-    pod, t = _make_pod_with_mock()
-    pod.write_connect = lambda: None               # no handshake in this test
-    t.responses = [b"\x00" * 16, _refused_resp(), b"\x00" * 16] * 3
-
+    t.responses += refused * 2
     assert pod.select_block(6) is False
-    assert len(t.sent) == 3
-    cursors = {pkt[12:16] for pkt in t.sent}
-    assert len(cursors) == 1                       # always the same cursor
+    assert len(t.sent) == 4
 
 
 def test_handshake_recovers_when_the_pedal_answers_the_priming_magic(monkeypatch):

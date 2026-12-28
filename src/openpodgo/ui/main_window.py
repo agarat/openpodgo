@@ -727,22 +727,12 @@ class MainWindow(QMainWindow):
         if ed is None or self.device is None:
             return
         blob = ed.to_blob()
-        # Affected block (the selected one): goes in the op 33 of the
-        # "apply/refresh" closing so the pedal refreshes the footswitch/LED
-        # without toggling it (see device._apply_edit). None if there is no block.
-        block_index = None
-        slot = self.editor_view._selected_slot()
-        if slot is not None:
-            try:
-                block_index = ed.block_index(slot)
-            except ValueError:
-                block_index = None
         self.statusBar().showMessage("Applying change on the pedal…")
         log.info("[timing] chain write: requested (%d B)", len(blob))
 
         def job():
             log.info("[timing] chain write: job start")
-            r = self.device.write_chain_blob(blob, block_index)
+            r = self.device.write_chain_blob(blob)
             log.info("[timing] chain write: job done (%s)", r)
             return r
 

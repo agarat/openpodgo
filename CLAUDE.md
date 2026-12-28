@@ -136,17 +136,18 @@ Verified live rules that decide whether a write is applied (all bit us — see
 - **Writes hold `transport.lock`** (reentrant): the IN endpoint is shared with
   the read and event channels, and the live-sync poller otherwise steals the
   echo (symptom: first attempt fails with "no response from channel …").
-- Reads do **not** invalidate the write channel (`_read_since_write` is only a
-  recovery flag); a full chain dump (op 21) is the exception and forces a fresh
-  write handshake.
+- Neither reads nor a full chain dump (op 21) invalidate the write channel
+  (`_read_since_write` is only a recovery flag). The dump is applied in the
+  background: `write_chain_blob` waits for the pedal's end report (event op 20)
+  before anything else is sent.
 - The UI writes on **every** change (coalesced ~80 ms, flushed on release), and
   `_save_to_pedal` flushes the editor's parameters before op 71.
-- **A refused write leaves the cursor desynced**: the pedal does not advance its
-  stream cursor for a command it refuses, while `send_write` does — so one
-  refusal makes every later write mispositioned (bursts of "the pedal did not
-  select block N"). One-shot write commands go through
-  `PodGo._write_command()`, which rewinds the cursor, resends, and only then
-  re-handshakes (spec 14).
+- **The write cursor counts the bytes RECEIVED from the pedal**, not the ones
+  sent; counting the request made the pedal refuse the command after a
+  `select_block`. In the other direction the pedal counts the length each frame
+  declares, so padding must not be declared (spec 15).
+- The event poll reads for 10 ms at most: it holds the transport lock, and a
+  write from the UI thread waits for it.
 - **Selecting a block on the pedal is op 78**: `{102: tx, 100: 78, 101: {98:
   block}}` with the same raw block index as `set_param` (found in a USBPcap
   capture of POD Go Edit; `device.select_block`, sent on every selection). Op 33

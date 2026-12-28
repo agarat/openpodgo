@@ -1,6 +1,9 @@
 # Spec 14 — Refused writes leave the cursor desynced (selection bursts)
 
-Status: ✅ resolved.
+Status: ✅ resolved, then **superseded by [spec 15](15-write-latency.md)**: the
+cursor counts the bytes received from the pedal, so there is nothing to rewind.
+The explanation of the cause below is wrong; the symptom and the "critical
+section" part still hold.
 
 ## Symptom
 

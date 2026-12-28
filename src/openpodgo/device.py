@@ -8,6 +8,7 @@ content reading and writing (Phases 3-4).
 from __future__ import annotations
 
 import logging
+import time
 import zlib
 
 from . import l6helix
@@ -101,6 +102,8 @@ class PodGo:
         self._event_session: EventSession | None = None
         self._info: DeviceInfo | None = None
         self._read_since_write = False
+        #: Events read while waiting for a write; `poll_event` delivers them.
+        self._held_events: list[bytes] = []
 
     @property
     def info(self) -> DeviceInfo | None:
@@ -246,6 +249,7 @@ class PodGo:
         self._require_session()
         session = EventSession(self._transport)
         session.handshake()
+        self._held_events.clear()  # from an earlier connection
         self._event_session = session
 
     def poll_event(self) -> list[bytes]:
@@ -262,7 +266,8 @@ class PodGo:
         if not lock.acquire(blocking=False):
             return []
         try:
-            return session.poll()
+            held, self._held_events = self._held_events, []
+            return held + session.poll()
         finally:
             lock.release()
 
@@ -299,21 +304,16 @@ class PodGo:
         )
 
     def _write_command(self, build, label: str) -> bool:
-        """Send one write command, keeping the stream cursor in sync if refused.
+        """Send one write command, retrying it once if the pedal refuses it.
 
-        The pedal validates the stream cursor and does NOT advance its own
-        position for a command it refuses, while `send_write` always advances
-        ours. One refused command therefore leaves EVERY later write
-        mispositioned (symptom: "the pedal did not select block N" repeats in a
-        burst, spec 14). So on a refusal the command is resent once at the
-        rewound cursor (idempotent: same command, same position), and only if
-        that also fails is the write channel re-handshaked before a last try.
+        A refused command is resent once on a fresh write channel: that
+        recovers a stream the pedal considers out of position, and a command it
+        rejects for its content is simply rejected again.
 
         `build()` returns the payload (a fresh tx id each call).
         """
-        ws = self._require_write_session()
-        for attempt in range(3):
-            cursor = ws.cursor
+        for attempt in range(2):
+            ws = self._require_write_session()
             resp = ws.send_write(build())
             if _write_ok(resp):
                 if attempt:
@@ -325,10 +325,7 @@ class PodGo:
                 detail = f" (103={body.get(103)}, 104={body.get(104)})"
             log.warning("%s → refused by the pedal%s (attempt %d)",
                         label, detail, attempt + 1)
-            ws.rewind_to(cursor)  # the pedal did not advance: resend here
-            if attempt == 1:      # twice refused: assume a desynced stream
-                self.write_connect()
-                ws = self._write_session  # type: ignore[assignment]
+            self._read_since_write = True  # force a fresh write handshake
         return False
 
     def set_param(
@@ -352,7 +349,7 @@ class PodGo:
         False): see `editor.PresetEditor.param_ref`. See `editor.PresetEditor.set_param`, which preserves
         the type in memory, so its value can be passed straight through.
 
-        A refusal is retried with the cursor rewound (see `_write_command`).
+        A refusal is retried once (see `_write_command`).
         """
         ok = self._write_command(
             lambda: {102: _write_tx_id(), 100: 30,
@@ -394,7 +391,7 @@ class PodGo:
                     block_index, wire_id)
         return False
 
-    def write_chain_blob(self, blob: bytes, block_index: int | None = None) -> bool:
+    def write_chain_blob(self, blob: bytes) -> bool:
         """Dump the full chain to the pedal (op 21) — structural editing.
 
         Used when moving/adding/removing blocks: re-serializes the entire
@@ -403,23 +400,19 @@ class PodGo:
         change-pedal-order-from-app.pcapng. The pedal applies the blob and
         notifies the new state via the event channel.
 
-        The write session CANNOT be reused between dumps: after a chunked
-        write the cursor/flow-control is desynced and the device ignores
-        the next one without a re-handshake (the first attempt fails and
-        only the retry, which reconnects, applies it). That's why we force
-        a fresh session before each dump and get it right on the first try.
+        The pedal only accepts the blob at first (``103: 1``) and applies it in
+        the background, so this waits until it says it has finished: sending
+        more commands before that is not something POD Go Edit ever does.
 
-        Retries once with forced reconnect if the ACK fails anyway.
+        Retries once with forced reconnect if the ACK fails.
         """
-        self._read_since_write = True  # force fresh write-handshake (see above)
         for attempt in range(2):
             ws = self._require_write_session()
+            tx_id = _write_tx_id()
             resp = ws.send_write_chunked(
-                {102: _write_tx_id(), 100: 21, 101: {110: blob}}
+                {102: tx_id, 100: 21, 101: {110: blob}}
             )
-            ok = _chain_write_ok(resp)
-            if ok:
-                self._apply_edit(ws, block_index)
+            if _chain_write_ok(resp) and self._wait_applied(tx_id):
                 log.info("write_chain_blob(%d B) → True", len(blob))
                 return True
             log.warning("write_chain_blob(%d B) → attempt %d failed", len(blob), attempt + 1)
@@ -427,10 +420,38 @@ class PodGo:
         log.warning("write_chain_blob(%d B) → False (after retry)", len(blob))
         return False
 
+    #: How long to wait for the pedal to finish a background operation. It
+    #: takes ~0.5 s for a chain dump.
+    APPLY_TIMEOUT_S = 2.0
+
+    def _wait_applied(self, tx_id: int) -> bool:
+        """Wait until the pedal reports that it finished operation `tx_id`.
+
+        The report is an event, ``{105: 20, 106: {102: tx_id, 103: status}}``.
+        The other events that arrive meanwhile are kept for `poll_event`.
+        Without the event channel (or a report) it waits the whole timeout and
+        gives the operation as done: the pedal had accepted it.
+        """
+        deadline = time.monotonic() + self.APPLY_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self._event_session is None:
+                time.sleep(self.APPLY_TIMEOUT_S)
+                return True
+            with self._transport.lock:
+                frames = self._event_session.poll()
+                self._held_events += frames
+            for frame in frames:
+                body = packets.decode_event_body(frame)
+                report = body.get(106) if body.get(105) == 20 else None
+                if isinstance(report, dict) and report.get(102) == tx_id:
+                    return report.get(103) == 0
+        log.warning("the pedal did not report the end of operation %d", tx_id)
+        return True
+
     def save_preset(self, setlist: int, slot: int, name: str) -> bool:
         """Save the edit buffer to the indicated slot.
 
-        A refusal is retried with the cursor rewound (see `_write_command`).
+        A refusal is retried once (see `_write_command`).
         """
         ok = self._write_command(
             lambda: {102: _write_tx_id(), 100: 71,
@@ -455,33 +476,6 @@ class PodGo:
             lambda: {102: _write_tx_id(), 100: 78, 101: {98: block_index}},
             f"select_block({block_index})",
         )
-
-    def _apply_edit(self, ws: WriteSession, block_index: int | None = None) -> None:
-        """Post-edit "apply/refresh" that POD Go Edit sends after an edit.
-
-        RE from change-pedal-from-app.pcapng: after set_model (op 40), the
-        official app sends op 33 ``{101: {102: block}}``, op 23 ``{101: None}``
-        and op 22 ``{101: None}`` (commit + refresh of the buffer). Without this
-        the pedal applies the data but does NOT refresh the footswitch/LED until
-        the switch is toggled. Best-effort: if these fail, the write is not
-        aborted.
-
-        Note (live RE, spec 12): op 33 is a READ of the block descriptor (it
-        answers ``{102: slot, 65: …, 67: [assignments]}``) and does NOT move the
-        pedal's edit focus.
-        """
-        if block_index is not None:
-            try:
-                ws.send_write(
-                    {102: _write_tx_id(), 100: 33, 101: {102: block_index}}
-                )
-            except (RuntimeError, OSError) as exc:
-                log.warning("_apply_edit op 33 failed: %s", exc)
-        for op in (23, 22):
-            try:
-                ws.send_write({102: _write_tx_id(), 100: op, 101: None})
-            except (RuntimeError, OSError) as exc:
-                log.warning("_apply_edit op %d failed: %s", op, exc)
 
     def _require_write_session(self) -> WriteSession:
         if self._write_session is None or self._read_since_write:

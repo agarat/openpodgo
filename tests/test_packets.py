@@ -214,6 +214,10 @@ def test_chunked_round_trip():
 def test_chunked_frame_layout():
     payload = {102: 1, 100: 21, 101: {110: b"x" * 2000}}
     frames = packets.build_vendor_write_chunked(payload, seq=0x20, cursor=0x30B3)
+    # The declared lengths leave the alignment padding out: they add up to the
+    # sub-header plus the body.
+    declared = sum(int.from_bytes(f[0:2], "little") - 8 for f in frames)
+    assert declared == 8 + int.from_bytes(frames[0][20:24], "little")
     for i, f in enumerate(frames):
         assert len(f) <= packets.WRITE_FRAME_MAX
         assert len(f) % 4 == 0  # aligned to 4 B
@@ -222,7 +226,6 @@ def test_chunked_frame_layout():
         assert f[9] == (0x20 + i) & 0xFF  # incremental seq
         assert f[11] == 0x04
         assert int.from_bytes(f[12:16], "little") == 0x30B3  # shared cursor
-        assert int.from_bytes(f[0:2], "little") == len(f) - 8  # lenf field
 
 
 def _capture_op21_payload():

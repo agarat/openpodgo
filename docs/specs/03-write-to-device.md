@@ -76,7 +76,8 @@ write is applied or silently discarded — each one bit us in the UI:
    or right after a preset change, applies with the current cursor (verified
    with 50 interleaved writes). `_read_since_write` is now only a recovery
    flag, set when a write fails. The exception is a full chain dump (op 21):
-   it does force a fresh write handshake because the flow control desyncs.
+   it does force a fresh write handshake because the flow control desyncs
+   (no longer: fixed in [spec 15](15-write-latency.md)).
 5. **The write must hold the transport lock.** The IN endpoint is shared with
    the read and event channels: the live-sync poller was reading our echo
    between write and drain, so the first attempt failed with "no response from

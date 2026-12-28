@@ -116,9 +116,11 @@ vendor op for assignments. `EditorView` emits `chain_write_requested` from
 refresh the footswitch/LED live until the switch is toggled. RE from
 change-pedal-from-app.pcapng: POD Go Edit closes every edit with op 33 (block)
 + **op 23 (None) + op 22 (None)** (commit + buffer refresh). `write_chain_blob`
-now sends op 23 + op 22 after the dump (`_apply_edit`) so the change is
-reflected without touching the pedal. 🔬 Pending live confirmation.
+used to send them after the dump, but the pedal never processed them (the
+channel was out of position, spec 15) and POD Go Edit does not send them after
+an op 21, so they were removed.
 
+**Superseded by [spec 15](15-write-latency.md): the session can be reused.**
 **Performance:** the write session **cannot be reused** between dumps
 (cursor/flow-control gets out of sync after a chunked write; the device
 ignores the next one without re-handshake). `write_chain_blob` now forces a
