@@ -77,7 +77,7 @@ def _crc_says_edited(active_blob: bytes, stored_crc: int) -> bool:
 
 
 def _chain_write_ok(resp: bytes) -> bool:
-    """Chain write status (op 21).
+    """Status of the ops the pedal applies in the background (20 and 21).
 
     Unlike set_param/save (echo ``103: 0``), the chain dump the pedal
     applies responds ``{102: tx, 103: 1, 104: None}`` (validated against
@@ -248,20 +248,16 @@ class PodGo:
         log.info("Write channel opened (src=0x1080, dst=0x03ED)")
 
     def change_preset(self, setlist: int, slot: int) -> bool:
-        """Switch to another preset. Uses the read channel (src=0x1001→0x03EF)."""
-        session = self._require_session()
-        seq = session.advance_seq()
-        pkt = packets.build_vendor_open(
-            packets.OPEN_PRESETS,
-            {102: _write_tx_id(), 100: 1, 101: {107: setlist, 101: slot}},
-            seq=seq,
+        """Switch to another preset (op 20, write channel).
+
+        The pedal answers ``103: 1`` (accepted, in progress); the preset is
+        loaded a moment later. RE from a POD Go Edit 2.50 capture.
+        """
+        ws = self._require_write_session()
+        resp = ws.send_write(
+            {102: _write_tx_id(), 100: 20, 101: {107: setlist, 108: slot}}
         )
-        try:
-            session.transport.request(pkt)
-        except Exception as exc:
-            log.warning("change_preset: error (setlist=%d slot=%d): %s", setlist, slot, exc)
-            return False
-        return True
+        return _chain_write_ok(resp)
 
     def set_snapshot(self, idx: int) -> bool:
         """Switch to snapshot idx (0-3)."""
