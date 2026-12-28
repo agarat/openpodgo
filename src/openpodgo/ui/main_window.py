@@ -13,7 +13,7 @@ import logging
 import time
 
 from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -137,6 +137,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(act_export)
         file_menu.addSeparator()
         act_quit = QAction("&Quit", self)
+        act_quit.setShortcut(QKeySequence("Ctrl+Q"))
         act_quit.triggered.connect(self.close)
         file_menu.addAction(act_quit)
 
@@ -722,12 +723,17 @@ class MainWindow(QMainWindow):
 
 def run() -> int:
     import os
+    import signal
     level = os.environ.get("PODGO_LOGLEVEL", "INFO").upper()
     logging.basicConfig(
         level=getattr(logging, level, logging.INFO),
         format="%(relativeCreated)7.0fms %(levelname)s %(name)s: %(message)s",
     )
+    # Enable terminal Ctrl+C (SIGINT) to terminate process immediately
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
     app = QApplication.instance() or QApplication([])
+
     apply_dark_theme(app)
     win = MainWindow()
     win.show()
