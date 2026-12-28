@@ -116,18 +116,6 @@ def test_build_write_uses_different_subheader():
     assert pkt[16:20] == bytes((0x01, 0x00, 0x06, 0x00))
 
 
-def test_build_change_preset_match_win_preset_change():
-    # Capture shows read channel (OPEN_PRESETS template), cmd=1, slot key=101
-    pkt = packets.build_vendor_open(
-        packets.OPEN_PRESETS,
-        {102: 1014, 100: 1, 101: {107: 1, 101: 7}},
-        seq=0xab,
-    )
-    body = packets.decode_open_body(pkt)
-    assert body == {102: 1014, 100: 1, 101: {107: 1, 101: 7}}
-    assert pkt[4] == 0x01 and pkt[5] == 0x10  # src=0x1001
-
-
 def test_build_set_snapshot_match_win_snapshot():
     pkt = packets.build_vendor_write(
         {102: 1018, 100: 88, 101: {92: 2}},

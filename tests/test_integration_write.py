@@ -98,20 +98,6 @@ def _make_pod_with_mock() -> tuple[PodGo, MockTransport]:
 # --- packet → session pipeline ---
 
 
-def test_build_and_parse_preset_change():
-    """build_vendor_open(OPEN_PRESETS) + decode_open_body round-trip for change_preset."""
-    pkt = packets.build_vendor_open(
-        packets.OPEN_PRESETS,
-        {102: 1010, 100: 1, 101: {107: 0, 101: 1}},
-        seq=0x06,
-    )
-    body = packets.decode_open_body(pkt)
-    assert body is not None
-    assert body[100] == 1
-    assert body[101][107] == 0
-    assert body[101][101] == 1
-
-
 def test_ok_resp_validation():
     """_ok_resp must have 103=0 (success)."""
     resp = _ok_resp()
@@ -215,21 +201,6 @@ def test_write_session_send_write_drains_and_returns_echo():
 # --- write packet construction ---
 
 
-def test_change_preset_build_and_resp():
-    """change_preset uses the read channel: cmd=1, slot key=101."""
-    pkt = packets.build_vendor_open(
-        packets.OPEN_PRESETS,
-        {102: 1010, 100: 1, 101: {107: 0, 101: 1}},
-        seq=0x06,
-    )
-    body = packets.decode_open_body(pkt)
-    assert body[100] == 1
-    assert body[101][107] == 0
-    assert body[101][101] == 1
-    # Read channel (src=0x1001)
-    assert pkt[4] == 0x01 and pkt[5] == 0x10
-
-
 def test_decode_open_body_accepts_write_response_subheader():
     """decode_open_body must accept subheader 00 00 06 00 (real device response).
 
@@ -329,19 +300,20 @@ def test_set_param_encodes_param_idx():
     assert body[101][119] == pytest.approx(0.7, abs=1e-4)
 
 
-def test_device_change_preset_uses_read_channel():
-    """device.change_preset must use the read channel (src=0x1001), cmd=1, slot key=101."""
+def test_device_change_preset():
+    """Op 20 on the write channel; ``103: 1`` means accepted, in progress."""
     pod, t = _make_pod_with_mock()
-    t.responses = [b"\x00" * 16]
+    echo = msgpack.packb({102: 1006, 103: 1, 104: None})
+    t.responses = [
+        b"\x00" * 16 + b"\x00\x00\x06\x00" + len(echo).to_bytes(4, "little") + echo
+    ]
 
-    pod.change_preset(setlist=1, slot=7)
+    assert pod.change_preset(setlist=1, slot=7) is True
 
-    sent = t.sent[-1]
-    assert sent[4] == 0x01 and sent[5] == 0x10    # src=0x1001, not 0x1080
+    sent = t.sent[0]
+    assert sent[4:8].hex() == "8010ed03"
     body = packets.decode_open_body(sent)
-    assert body[100] == 1                          # cmd=1, not 20
-    assert body[101][107] == 1                     # setlist
-    assert body[101][101] == 7                     # slot key=101, not 108
+    assert body[100] == 20 and body[101] == {107: 1, 108: 7}
 
 
 def test_flush_editor_params_resilient():

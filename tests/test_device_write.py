@@ -6,20 +6,6 @@ import pytest
 from openpodgo import packets
 
 
-def test_change_preset_builds_correct_packet():
-    # Read channel: build_vendor_open(OPEN_PRESETS), cmd=1, slot key=101
-    pkt = packets.build_vendor_open(
-        packets.OPEN_PRESETS,
-        {102: 1014, 100: 1, 101: {107: 1, 101: 7}},
-        seq=0xab,
-    )
-    body = packets.decode_open_body(pkt)
-    assert body is not None
-    assert body[100] == 1
-    assert body[101] == {107: 1, 101: 7}
-    assert pkt[4] == 0x01 and pkt[5] == 0x10  # src=0x1001
-
-
 def test_set_snapshot_builds_correct_packet():
     pkt = packets.build_vendor_write(
         {102: 1018, 100: 88, 101: {92: 2}},
