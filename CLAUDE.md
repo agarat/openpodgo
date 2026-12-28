@@ -146,6 +146,8 @@ Verified live rules that decide whether a write is applied (all bit us — see
   sent; counting the request made the pedal refuse the command after a
   `select_block`. In the other direction the pedal counts the length each frame
   declares, so padding must not be declared (spec 15).
+- The pedal drops the write channel after < 4 s of silence: `poll_event` sends
+  its keepalive every second.
 - The event poll reads for 10 ms at most: it holds the transport lock, and a
   write from the UI thread waits for it.
 - **Selecting a block on the pedal is op 78**: `{102: tx, 100: 78, 101: {98:

@@ -6,6 +6,7 @@ Status: ✅ resolved (measured on a POD Go, firmware 2.50).
 |---|---|---|
 | Move or change a block (op 21) | 4.0–4.6 s | ~0.4 s |
 | Parameter change while live sync runs | up to ~200 ms, freezing the window | ~3 ms (12 ms at most) |
+| First change after a few seconds idle | ~0.4 s, or 1.6 s for a block | same as any other |
 | First change after selecting a block | ~0.5 s (refused twice, reconnect) | ~3 ms |
 
 ## Causes
@@ -21,6 +22,8 @@ Status: ✅ resolved (measured on a POD Go, firmware 2.50).
    attempt timed out (2 s) and three follow-up commands without an answer.
 4. **The event poll held the transport lock for up to 200 ms** waiting for a
    keepalive answer, and parameter writes run on the UI thread.
+5. **No keepalive on the write channel.** The pedal drops it in less than 4 s of
+   silence, so the first command after a pause needed a new handshake.
 
 ## Fix
 
@@ -32,5 +35,7 @@ Status: ✅ resolved (measured on a POD Go, firmware 2.50).
   `write_chain_blob` waits for it. A test that sent commands right after a dump
   left the pedal unresponsive until it was power cycled; the exact trigger was
   not isolated.
+- `poll_event` also sends the write channel's keepalive every second, like POD Go
+  Edit.
 - The poll reads for 10 ms and sends its keepalive every 200 ms. Events read by
   another operation are kept in `UsbTransport.events` instead of being lost.

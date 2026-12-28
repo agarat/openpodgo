@@ -156,6 +156,7 @@ class WriteSession:
         self._cursor = 0x00
         #: Bytes sent so far as the pedal counts them (cursor of its acks).
         self._sent = 0x00
+        self._next_keepalive = 0.0
 
     @property
     def seq(self) -> int:
@@ -232,6 +233,22 @@ class WriteSession:
             self._cursor += packets.write_cursor_advance(resp)
         return resp, framed
 
+    #: Time between keepalives, the same as POD Go Edit.
+    KEEPALIVE_S = 1.0
+
+    def keepalive(self) -> None:
+        """Tell the pedal the channel is in use, if it is time to.
+
+        Without it the pedal drops the channel in less than 4 s: the next
+        command goes unanswered and needs a new handshake.
+        """
+        now = time.monotonic()
+        if self._open and now >= self._next_keepalive:
+            self._next_keepalive = now + self.KEEPALIVE_S
+            self.transport.write(
+                packets.build_write_keepalive(self.advance_seq(), self._cursor)
+            )
+
     def send_write(self, payload: dict, cmd: int = 0x04) -> bytes:
         """Send a write command at the current cursor and return its echoed status.
 
@@ -249,14 +266,16 @@ class WriteSession:
         commands whose reply has the same size (`set_param`), and made the pedal
         refuse whatever followed the others (`select_block`: 19 vs 17 bytes).
         """
-        seq = self.advance_seq()
-        pkt = packets.build_vendor_write(payload, seq=seq, cmd=cmd, cursor=self._cursor)
-        self._sent += 8 + int.from_bytes(pkt[20:22], "little")
         tx_id = payload.get(102)
         echo = b""
         # The lock spans write + drain: an event poll running in between would
-        # read (and steal) this command's echo, making the write fail.
+        # read (and steal) this command's echo, making the write fail. The
+        # packet is built inside too: a keepalive also takes a `seq`.
         with self.transport.lock:
+            pkt = packets.build_vendor_write(
+                payload, seq=self.advance_seq(), cmd=cmd, cursor=self._cursor
+            )
+            self._sent += 8 + int.from_bytes(pkt[20:22], "little")
             self.transport.write(pkt)
             while True:
                 try:
@@ -283,17 +302,16 @@ class WriteSession:
         import msgpack
 
         body = msgpack.packb(payload, use_single_float=True, use_bin_type=False)
-        frames = packets.build_vendor_write_chunked(
-            payload, seq=self._seq, cursor=self._cursor, cmd=cmd
-        )
-        self._seq = (self._seq + len(frames)) & 0xFF
-        base = self._sent
-        self._sent += 8 + len(body)
         echo = b""
         # One lock for the whole dump: the frames belong to one message and a
         # concurrent event poll could read them as its own responses.
         with self.transport.lock:
-            target = base
+            frames = packets.build_vendor_write_chunked(
+                payload, seq=self._seq, cursor=self._cursor, cmd=cmd
+            )
+            self._seq = (self._seq + len(frames)) & 0xFF
+            target = self._sent
+            self._sent += 8 + len(body)
             for frame in frames:
                 self.transport.write(frame)
                 # The last frame is padded; the pedal does not count the padding.

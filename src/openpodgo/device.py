@@ -266,6 +266,8 @@ class PodGo:
         if not lock.acquire(blocking=False):
             return []
         try:
+            if self._write_session is not None:
+                self._write_session.keepalive()
             held, self._held_events = self._held_events, []
             return held + session.poll()
         finally:

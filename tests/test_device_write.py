@@ -123,6 +123,36 @@ def test_large_write_leaves_the_channel_in_position(size):
     assert obj[100] == 21 and obj[101][110] == b"x" * size
 
 
+def test_write_keepalive_keeps_its_rhythm_and_the_sequence(monkeypatch):
+    """Captured live: without a keepalive the pedal drops the channel in < 4 s."""
+    from openpodgo import session
+
+    now = [100.0]
+    monkeypatch.setattr(session.time, "monotonic", lambda: now[0])
+    t = PedalTransport()
+    ws = session.WriteSession(t)
+    ws.keepalive()
+    assert t.sent == []  # channel not open yet
+    ws._open, ws._seq, ws._cursor = True, 0x06, 0x105B
+    for now[0] in (100.0, 100.5, 101.0):
+        ws.keepalive()
+    assert [(f[9], f[11]) for f in t.sent] == [(6, 0x10), (7, 0x10)]
+    assert t.sent[0][4:8] == bytes((0x80, 0x10, 0xED, 0x03))
+    assert t.sent[0][12:16] == (0x105B).to_bytes(4, "little")
+    assert ws.seq == 0x08
+
+
+def test_poll_event_sends_the_write_keepalive():
+    from types import SimpleNamespace
+
+    from openpodgo.device import PodGo
+
+    pod, beats = PodGo(), []
+    pod._event_session = SimpleNamespace(poll=lambda: [])
+    pod._write_session = SimpleNamespace(keepalive=lambda: beats.append(1))
+    assert pod.poll_event() == [] and beats == [1]
+
+
 def test_large_write_stops_when_the_pedal_stops_confirming():
     t = PedalTransport(silent_after=2)
     _, echo = _large_write(t, 3000)
@@ -168,7 +198,9 @@ def test_chain_write_waits_for_the_pedal_and_keeps_the_events(status, expected):
         ]]
         return _framed_echo({102: payload[102], 103: 1, 104: None})
 
-    pod._write_session = SimpleNamespace(send_write_chunked=chunked)
+    pod._write_session = SimpleNamespace(
+        send_write_chunked=chunked, keepalive=lambda: None
+    )
     pod.write_connect = lambda: setattr(pod, "_read_since_write", False)
     pod._event_session = SimpleNamespace(poll=lambda: pending.pop(0) if pending else [])
 

@@ -347,6 +347,13 @@ def build_write_chunk(seq: int, cursor: int) -> bytes:
     )
 
 
+def build_write_keepalive(seq: int, cursor: int) -> bytes:
+    """cmd=0x10 keepalive for the write channel (host → device)."""
+    pkt = bytearray(build_write_chunk(seq, cursor))
+    pkt[11] = 0x10
+    return bytes(pkt)
+
+
 def write_cursor_advance(resp: bytes) -> int:
     """How much the write stream cursor advances after a response.
 
