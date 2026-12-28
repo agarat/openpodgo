@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -336,3 +338,14 @@ def save_pgp(data: dict, path: str | Path) -> None:
     Path(path).write_text(
         json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+
+
+def save_presets_zip(presets: list[tuple[str, str, dict]], path: str | Path) -> None:
+    """Writes (slot text, name, .pgp dict) entries to a .zip, one .pgp per preset."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for slot_text, name, pgp in presets:
+            safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip()
+            zf.writestr(
+                f"{slot_text} {safe}.pgp",
+                json.dumps(pgp, indent=2, ensure_ascii=False),
+            )

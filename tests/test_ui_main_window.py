@@ -245,3 +245,56 @@ def test_font_scale_env(app, monkeypatch):
         assert f"color: #e6e6e6; font-size: {size}" in app.styleSheet()
     monkeypatch.delenv("PODGO_FONT_SCALE")
     apply_dark_theme(app)
+
+
+class _FakePedal:
+    """Pedal + MIDI: slot 1 never loads, slot 2 has a model with no .pgp mapping."""
+
+    connected = True
+
+    def __init__(self):
+        self.slot = 3
+        self.pre = l6helix.parse_blob(
+            l6helix.extract_blob((CAPS / "spec02_knob.bin").read_bytes())
+        )
+
+    def recall(self, _setlist, slot):
+        if slot != 1:
+            self.slot = slot
+
+    def active_state(self):
+        return types.SimpleNamespace(setlist=0, slot=self.slot, name=f"A/B {self.slot}")
+
+    def active_preset(self):
+        return self.pre
+
+
+def test_read_setlist_reports_unreadable_slots_and_returns_home(app, monkeypatch):
+    from openpodgo.ui import main_window
+    monkeypatch.setattr(main_window, "RECALL_SETTLE_S", 0)
+    win = _window(app)
+    win.device = win.midi = pedal = _FakePedal()
+    to_pgp = editor.PresetEditor.to_pgp
+
+    def fake_to_pgp(self, name):
+        if name == "A/B 2":
+            raise editor.UnknownModelError("looper")
+        return to_pgp(self, name)
+
+    monkeypatch.setattr(editor.PresetEditor, "to_pgp", fake_to_pgp)
+    presets, skipped = win._read_setlist(0, 4, lambda: False)
+    assert [text for text, _name, _pgp in presets] == ["01A", "01D"]
+    assert [s[:3] for s in skipped] == ["01B", "01C"]
+    assert pedal.slot == 3  # back on the preset the user had loaded
+    win.device = main_window.PodGo()  # closing the window must not touch the fake
+
+
+def test_save_presets_zip_names_and_content(tmp_path):
+    import json
+    import zipfile
+    from openpodgo.preset import save_presets_zip
+    path = tmp_path / "x.zip"
+    save_presets_zip([("01A", "A/B: ñ", {"k": "ñ"}), ("01B", "A/B: ñ", {"k": 2})], path)
+    with zipfile.ZipFile(path) as zf:
+        assert zf.namelist() == ["01A A_B_ ñ.pgp", "01B A_B_ ñ.pgp"]
+        assert json.loads(zf.read("01A A_B_ ñ.pgp")) == {"k": "ñ"}
