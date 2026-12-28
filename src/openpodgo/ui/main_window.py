@@ -547,14 +547,23 @@ class MainWindow(QMainWindow):
 
         def job():
             presets, skipped = self._read_setlist(setlist, count, cancel.is_set)
+            error = None
             if not cancel.is_set():
-                save_presets_zip(presets, path)
-            return presets, skipped
+                try:
+                    save_presets_zip(presets, path)
+                except OSError as exc:  # disk problem, not a lost pedal
+                    error = exc
+            return presets, skipped, error
 
         def on_done(result) -> None:
-            presets, skipped = result
+            presets, skipped, error = result
             if cancel.is_set():
                 self._status("Export cancelled")
+                return
+            if error is not None:
+                QMessageBox.warning(
+                    self, "Export setlist", f"Could not write the file:\n{error}"
+                )
                 return
             text = f"{len(presets)} presets exported to {Path(path).name}."
             if skipped:
