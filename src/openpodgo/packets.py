@@ -232,6 +232,9 @@ WRITE_FIRST_APP_SEQ = 0x06
 #: advances it per command. See `write_cursor_advance`.
 WRITE_DEFAULT_CURSOR = 0x0000203F
 
+#: Bytes 4:8 of what the pedal sends on the write channel (0x03ED → 0x1080).
+WRITE_REPLY_CHANNEL = bytes((0xED, 0x03, 0x80, 0x10))
+
 #: Sub-headers that mark a framed response (with body_len in 20:22). Other
 #: data responses are raw windows starting at msgpack.
 WRITE_FRAMED_SUBHEADERS = (
@@ -316,9 +319,10 @@ def build_vendor_write_chunked(
         room = WRITE_FRAME_MAX - 16 - len(prefix)
         chunk = body[pos:pos + room]
         data = prefix + chunk
-        pad = (-len(data)) % 4
-        data += b"\x00" * pad
-        frames.append(bytes(_write_frame_header(seq, cursor, len(data), cmd)) + data)
+        # The header declares the length WITHOUT the padding: the pedal counts
+        # what it declares, and one extra byte left the channel out of position.
+        header = _write_frame_header(seq, cursor, len(data), cmd)
+        frames.append(bytes(header) + data + b"\x00" * (-len(data) % 4))
         pos += len(chunk)
         seq = (seq + 1) & 0xFF
         first = False
@@ -341,6 +345,13 @@ def build_write_chunk(seq: int, cursor: int) -> bytes:
          WRITE_DST & 0xFF, (WRITE_DST >> 8) & 0xFF,
          0x00, seq, 0x00, 0x08, o[0], o[1], o[2], o[3])
     )
+
+
+def build_write_keepalive(seq: int, cursor: int) -> bytes:
+    """cmd=0x10 keepalive for the write channel (host → device)."""
+    pkt = bytearray(build_write_chunk(seq, cursor))
+    pkt[11] = 0x10
+    return bytes(pkt)
 
 
 def write_cursor_advance(resp: bytes) -> int:
@@ -402,6 +413,17 @@ def build_event_ack(seq: int, cursor: int) -> bytes:
          EVENT_DST & 0xFF, (EVENT_DST >> 8) & 0xFF,
          0x00, seq, 0x00, 0x08, o[0], o[1], o[2], o[3])
     )
+
+
+def decode_event_body(frame: bytes) -> dict:
+    """MessagePack body of an event data frame ({} if it is not a dict)."""
+    unpacker = msgpack.Unpacker(strict_map_key=False, raw=False)
+    unpacker.feed(frame[24:])  # a direct unpackb would fail on the padding
+    try:
+        body = unpacker.unpack()
+    except Exception:  # noqa: BLE001 — incomplete or malformed frame
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 def event_cursor_advance(resp: bytes) -> int:

@@ -65,36 +65,98 @@ def test_write_tx_id_increments():
     assert b == a + 1
 
 
-def test_send_write_chunked_emits_op21(monkeypatch):
-    """send_write_chunked fragments an op 21 with the blob in key 110."""
-    import msgpack
+class PedalTransport:
+    """Pedal side of a large write, as captured live: it confirms the bytes
+    DECLARED by each frame and answers the command midway."""
+
+    def __init__(self, base=0x21A, silent_after=None):
+        self.lock = threading.RLock()
+        self.sent, self.queue = [], []
+        self.count, self.silent_after = base, silent_after
+
+    def write(self, pkt):
+        self.sent.append(pkt)
+        if self.silent_after is not None and len(self.sent) > self.silent_after:
+            return
+        self.count += int.from_bytes(pkt[0:2], "little") - 8
+        if len(self.sent) == 2:
+            self.queue.append(_framed_echo({102: 1, 103: 1, 104: None}))
+            self.queue.append(self._ack(self.count - 100))  # stale: not enough
+        self.queue.append(self._ack(self.count))
+
+    @staticmethod
+    def _ack(cursor):
+        return bytes.fromhex("08000018ed0380100000") + b"\0\x08" + cursor.to_bytes(4, "little")
+
+    def read(self, timeout_ms=None):
+        from openpodgo.usb_transport import TransportError
+
+        if not self.queue:
+            raise TransportError("timeout")
+        return self.queue.pop(0)
+
+
+def _large_write(transport, size):
     from openpodgo.session import WriteSession
-    from openpodgo.usb_transport import TransportError
 
-    blob = b"l6-helix\x00" + bytes(range(256)) * 12  # ~3 KB → varios frames
-    sent: list[bytes] = []
+    ws = WriteSession(transport)
+    ws._seq, ws._cursor, ws._sent, ws._open = 0x06, 0x105B, 0x21A, True
+    return ws, ws.send_write_chunked({102: 1, 100: 21, 101: {110: b"x" * size}})
 
-    class FakeTransport:
-        lock = threading.RLock()  # same contract as UsbTransport
 
-        def write(self, pkt):
-            sent.append(pkt)
+@pytest.mark.parametrize("size", [3000, 3001, 3002, 3003])
+def test_large_write_leaves_the_channel_in_position(size):
+    """The padding of the last fragment is not declared: the pedal counted it
+    and ignored every command after a chain write."""
+    import msgpack
 
-        def read(self, timeout_ms=None):
-            raise TransportError("empty")  # no responses to drain
+    t = PedalTransport()
+    ws, echo = _large_write(t, size)
 
-    ws = WriteSession(FakeTransport())
-    ws._seq, ws._cursor, ws._open = 0x06, 0x2040, True
-    ws.send_write_chunked({102: 1, 100: 21, 101: {110: blob}})
-
-    assert len(sent) > 1  # it fragmented
-    body = b""
-    for i, f in enumerate(sent):
-        body += f[24:] if i == 0 else f[16:]
-    total = int.from_bytes(sent[0][20:24], "little")
+    assert packets.decode_open_body(echo)[103] == 1
+    assert len(t.sent) > 1 and all(len(f) % 4 == 0 for f in t.sent)
+    total = int.from_bytes(t.sent[0][20:24], "little")
+    assert t.count == ws._sent == 0x21A + 8 + total
+    assert ws.cursor == 0x105B + 8 + int.from_bytes(echo[20:22], "little")
+    body = b"".join(f[24:] if i == 0 else f[16:] for i, f in enumerate(t.sent))
     obj = msgpack.unpackb(body[:total], raw=True, strict_map_key=False)
-    assert obj[100] == 21
-    assert obj[101][110] == blob
+    assert obj[100] == 21 and obj[101][110] == b"x" * size
+
+
+def test_write_keepalive_keeps_its_rhythm_and_the_sequence(monkeypatch):
+    """Captured live: without a keepalive the pedal drops the channel in < 4 s."""
+    from openpodgo import session
+
+    now = [100.0]
+    monkeypatch.setattr(session.time, "monotonic", lambda: now[0])
+    t = PedalTransport()
+    ws = session.WriteSession(t)
+    ws.keepalive()
+    assert t.sent == []  # channel not open yet
+    ws._open, ws._seq, ws._cursor = True, 0x06, 0x105B
+    for now[0] in (100.0, 100.5, 101.0):
+        ws.keepalive()
+    assert [(f[9], f[11]) for f in t.sent] == [(6, 0x10), (7, 0x10)]
+    assert t.sent[0][4:8] == bytes((0x80, 0x10, 0xED, 0x03))
+    assert t.sent[0][12:16] == (0x105B).to_bytes(4, "little")
+    assert ws.seq == 0x08
+
+
+def test_poll_event_sends_the_write_keepalive():
+    from types import SimpleNamespace
+
+    from openpodgo.device import PodGo
+
+    pod, beats = PodGo(), []
+    pod._event_session = SimpleNamespace(poll=lambda: [])
+    pod._write_session = SimpleNamespace(keepalive=lambda: beats.append(1))
+    assert pod.poll_event() == [] and beats == [1]
+
+
+def test_large_write_stops_when_the_pedal_stops_confirming():
+    t = PedalTransport(silent_after=2)
+    _, echo = _large_write(t, 3000)
+    assert echo == b"" and len(t.sent) == 3
 
 
 def _framed_echo(body_dict: dict) -> bytes:
@@ -108,43 +170,45 @@ def _framed_echo(body_dict: dict) -> bytes:
     return bytes(pkt) + body
 
 
-def test_write_chain_blob_fresh_handshake(monkeypatch):
-    """Each blob dump (op 21) re-handshakes the write channel.
+def _event(body: dict) -> bytes:
+    import msgpack
 
-    The write session desyncs after a chunked write (its flow-control/cursor
-    model is approximate), so reusing it causes the first attempt to fail and
-    triggers reconnect+retry (~1 s lost per write). To succeed on the first
-    attempt, write_chain_blob forces a fresh session.
-    """
-    from openpodgo.device import PodGo
+    raw = msgpack.packb(body)
+    return b"\0" * 20 + len(raw).to_bytes(4, "little") + raw + b"\0\0"
 
-    pod = PodGo()
-    connects: list[bool] = []
-    writes: list[int] = []
 
-    class FakeWS:
-        def send_write_chunked(self, payload, cmd=0x04):
-            return _framed_echo({102: 1, 103: 1, 104: None})
+@pytest.mark.parametrize("status, expected", [(0, True), (255, False)])
+def test_chain_write_waits_for_the_pedal_and_keeps_the_events(status, expected):
+    """The pedal applies the blob in the background and reports the end as an
+    event; the rest of the burst still has to reach the UI."""
+    from types import SimpleNamespace
 
-        def send_write(self, payload, cmd=0x04):
-            writes.append(payload[100])
-            return b""
+    from openpodgo import device
 
-    def fake_write_connect():
-        connects.append(True)
-        pod._write_session = FakeWS()
-        pod._read_since_write = False
+    pod = device.PodGo()
+    sent = []
+    changed = _event({105: 21, 106: None})
+    pending = []
 
-    monkeypatch.setattr(pod, "write_connect", fake_write_connect)
-    # Write session already open and NOT marked for reconnect: reusable.
-    pod._write_session = FakeWS()
-    pod._read_since_write = False
+    def chunked(payload):
+        sent.append(payload[102])
+        pending[:] = [[], [changed], [
+            _event({105: 20, 106: {102: payload[102] - 1, 103: 0}}),  # another
+            _event({105: 20, 106: {102: payload[102], 103: status}}),
+        ]]
+        return _framed_echo({102: payload[102], 103: 1, 104: None})
 
-    assert pod.write_chain_blob(b"l6-helix\x00data") is True
-    assert connects == [True]  # re-handshaked despite having "reusable" session
-    # After the dump it sends the "apply/refresh" close (op 23 + op 22) so
-    # the pedal refreshes without needing to toggle the footswitch.
-    assert writes == [23, 22]
+    pod._write_session = SimpleNamespace(
+        send_write_chunked=chunked, keepalive=lambda: None
+    )
+    pod.write_connect = lambda: setattr(pod, "_read_since_write", False)
+    pod._event_session = SimpleNamespace(poll=lambda: pending.pop(0) if pending else [])
+
+    assert pod.write_chain_blob(b"l6-helix\0") is expected
+    assert len(sent) == (1 if expected else 2)
+    assert not pending
+    assert pod.poll_event()[0] == changed
+    assert pod.poll_event() == []
 
 
 def test_chain_write_ok_accepts_103_one():

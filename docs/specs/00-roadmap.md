@@ -77,6 +77,7 @@ Pending **with pedal connected** (close the app first):
 | 12 | Block focus on the pedal (app → pedal) | [12-block-focus.md](12-block-focus.md) | ✅ resolved: the select command is **op 78** `{101: {98: block}}`, found in a USBPcap capture of POD Go Edit; `device.select_block` + `MainWindow._on_block_selected` send it on every block/Input/Output selection (op 33 turned out to be a *read*). |
 | 13 | USB sync speed (why it was slow) | [13-sync-performance.md](13-sync-performance.md) | ✅ resolved: the pedal drops the handshake magic after the first one, so every operation paid a failed attempt + 300 ms backoff; priming the magic makes each read ~600 ms instead of ~1.2 s (connect 2.5 s, preset switch 1.6 s) and setlists+presets now share one session. |
 | 14 | Refused writes desync the stream cursor | [14-write-cursor-resync.md](14-write-cursor-resync.md) | ✅ resolved: a refused command does not advance the pedal's cursor but ours did, so one failure made every later write mispositioned (block-selection bursts); `_write_command` rewinds and resends, and re-handshakes only if that also fails. |
+| 15 | Write latency | [15-write-latency.md](15-write-latency.md) | ✅ resolved: the write cursor counts received bytes and padding is not declared, so nothing is refused or reconnected; the event poll no longer blocks the UI. |
 ## How to pick up (quick setup)
 
 ```bash

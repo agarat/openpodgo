@@ -104,3 +104,20 @@ def test_poll_closed_session_returns_empty():
     t, _ = _make_transport([EVENT_KEEPALIVE])
     s = EventSession(t)  # _open = False
     assert s.poll() == []
+
+
+def test_events_read_by_another_operation_are_not_lost():
+    """The IN endpoint is shared: a write can pick up an event."""
+    frame = _event_data_frame(b"\x01\x02\x03\x04")
+    s, dev = _open_session([frame])
+    s.transport.read()  # e.g. a write waiting for its echo
+    assert s.poll() == [frame]
+    assert s.cursor == packets.EVENT_REST_CURSOR + 12
+
+
+def test_keepalives_are_spaced_out():
+    """Polling is frequent and short; the keepalive keeps its own rhythm."""
+    s, dev = _open_session([])
+    for _ in range(5):
+        s.poll()
+    assert len(dev.written) == 1

@@ -17,24 +17,6 @@ MAX_INIT_ATTEMPTS = 5
 BACKOFF_BASE_MS = 300
 
 
-def _frame_desc(p: bytes) -> str:
-    """Summary of a write channel frame for debug logs.
-
-    Decodes the 16 B header fields: cmd (p[11]), seq (p[9]), cursor
-    (p[12:16] u32 LE) and src/dst (p[4:8]). Used for comparing our
-    exchange against change-pedal-order-from-app.pcapng (#flow-control op 21).
-    """
-    if len(p) < 16:
-        return f"len={len(p)} <16B {p.hex(' ')}"
-    cmd = p[11]
-    seq = p[9]
-    cursor = int.from_bytes(p[12:16], "little")
-    return (
-        f"len={len(p):4} cmd={cmd:#04x} seq={seq:3} cursor={cursor:#08x} "
-        f"src={p[4:6].hex()}->{p[6:8].hex()} sub={p[16:20].hex(' ') if len(p) >= 20 else ''}"
-    )
-
-
 class SessionError(Exception):
     """Could not establish application session with the device."""
 
@@ -168,10 +150,13 @@ class WriteSession:
         self.transport = transport
         self._seq = 0x00
         self._open = False
-        #: Position in the write stream. Initialized in handshake() and
-        #: advanced per command; the device validates the cursor against its
-        #: own position and discards (ACKing) mispositioned commands.
+        #: Bytes RECEIVED from the pedal on this channel (not sent: verified
+        #: against POD Go Edit captures). The pedal checks it and refuses
+        #: mispositioned commands.
         self._cursor = 0x00
+        #: Bytes sent so far as the pedal counts them (cursor of its acks).
+        self._sent = 0x00
+        self._next_keepalive = 0.0
 
     @property
     def seq(self) -> int:
@@ -180,17 +165,6 @@ class WriteSession:
     @property
     def cursor(self) -> int:
         return self._cursor
-
-    def rewind_to(self, cursor: int) -> None:
-        """Put the stream cursor back before a command the pedal did NOT apply.
-
-        The pedal validates the cursor: a command it refuses does not advance
-        its own position, while `send_write` always advances ours. Resending at
-        the rewound cursor is idempotent (same command, same position), so a
-        refused command is retried there instead of leaving every later write
-        mispositioned — the "the pedal did not select block N" burst (spec 14).
-        """
-        self._cursor = cursor
 
     def advance_seq(self) -> int:
         current = self._seq
@@ -221,6 +195,7 @@ class WriteSession:
                         resp = self.transport.request(pkt)
                 self._seq = 0x05
                 self._cursor = open2_cursor + packets.write_cursor_advance(resp)
+                self._sent = int.from_bytes(resp[12:16], "little")
                 self._open = True
                 log.info(
                     "Write handshake completed (attempt %d); cursor=%#06x",
@@ -242,10 +217,37 @@ class WriteSession:
     #: Per-read timeout when draining write command responses.
     WRITE_DRAIN_MS = 250
 
-    #: Shorter timeout between fragmented send frames (op 21): the pedal
-    #: grants credits (cmd=0x08) in a few ms, so a 250 ms drain per frame
-    #: adds ~2 s of dead wait. 80 ms is enough to read the grants.
-    WRITE_CHUNK_DRAIN_MS = 80
+    #: How long the pedal may take to confirm one fragment of a large write.
+    #: It usually takes ~2 ms, or up to ~200 ms when it is busy.
+    WRITE_CHUNK_ACK_MS = 1000
+
+    def _read_write_frame(self, timeout_ms: int) -> tuple[bytes, bool]:
+        """Read one packet; returns it and whether it is a framed reply.
+
+        Every framed reply moves the cursor, including one that belongs to an
+        earlier command.
+        """
+        resp = self.transport.read(timeout_ms)
+        framed = len(resp) > 24 and resp[16:20] in packets.WRITE_FRAMED_SUBHEADERS
+        if framed:
+            self._cursor += packets.write_cursor_advance(resp)
+        return resp, framed
+
+    #: Time between keepalives, the same as POD Go Edit.
+    KEEPALIVE_S = 1.0
+
+    def keepalive(self) -> None:
+        """Tell the pedal the channel is in use, if it is time to.
+
+        Without it the pedal drops the channel in less than 4 s: the next
+        command goes unanswered and needs a new handshake.
+        """
+        now = time.monotonic()
+        if self._open and now >= self._next_keepalive:
+            self._next_keepalive = now + self.KEEPALIVE_S
+            self.transport.write(
+                packets.build_write_keepalive(self.advance_seq(), self._cursor)
+            )
 
     def send_write(self, payload: dict, cmd: int = 0x04) -> bytes:
         """Send a write command at the current cursor and return its echoed status.
@@ -259,25 +261,28 @@ class WriteSession:
         The echo repeats the command's tx id (k102), so the drain stops at OUR
         echo and does not wait for the acks: they hold no status, the next
         drain consumes them, and anything left over on the IN endpoint is
-        discarded by the channel filter of the read path. Advances the cursor by
-        the request footprint (8 + body_len); keeping it synchronized is what
-        makes the device apply the change instead of just ACKing it.
+        discarded by the channel filter of the read path. The cursor advances by
+        the size of each REPLY: counting the request instead only worked for
+        commands whose reply has the same size (`set_param`), and made the pedal
+        refuse whatever followed the others (`select_block`: 19 vs 17 bytes).
         """
-        seq = self.advance_seq()
-        pkt = packets.build_vendor_write(payload, seq=seq, cmd=cmd, cursor=self._cursor)
-        self._cursor += 8 + int.from_bytes(pkt[20:22], "little")
         tx_id = payload.get(102)
         echo = b""
         # The lock spans write + drain: an event poll running in between would
-        # read (and steal) this command's echo, making the write fail.
+        # read (and steal) this command's echo, making the write fail. The
+        # packet is built inside too: a keepalive also takes a `seq`.
         with self.transport.lock:
+            pkt = packets.build_vendor_write(
+                payload, seq=self.advance_seq(), cmd=cmd, cursor=self._cursor
+            )
+            self._sent += 8 + int.from_bytes(pkt[20:22], "little")
             self.transport.write(pkt)
             while True:
                 try:
-                    resp = self.transport.read(self.WRITE_DRAIN_MS)
+                    resp, framed = self._read_write_frame(self.WRITE_DRAIN_MS)
                 except TransportError:
                     break
-                if len(resp) > 24 and resp[16:20] in packets.WRITE_FRAMED_SUBHEADERS:
+                if framed:
                     echo = resp  # the framed frame carries the status
                     body = packets.decode_open_body(resp)
                     if tx_id is None or (
@@ -289,42 +294,48 @@ class WriteSession:
     def send_write_chunked(self, payload: dict, cmd: int = 0x04) -> bytes:
         """Send a large fragmented payload (op 21, dump the chain).
 
-        Sends all frames at the current cursor with incremental `seq` (same as
-        in the change-pedal-order-from-app.pcapng capture, where frames of the
-        same message share cursor), draining between frames the device's flow
-        control responses (cmd=0x08) and keeping the framed echo that carries
-        the status. Advances the cursor by the message footprint (subheader 8 +
-        body), same as `send_write`.
-
-        Note: fine-grained flow control (when the device requests each window)
-        is pending live validation; this loop is the best model of the capture.
+        Each fragment waits until the pedal confirms every byte sent so far (the
+        cursor of its cmd=0x08 acks), as POD Go Edit does. The status echo
+        arrives midway; the change is applied later (see
+        `PodGo._wait_applied`). Returns b"" if the pedal stops confirming.
         """
         import msgpack
 
         body = msgpack.packb(payload, use_single_float=True, use_bin_type=False)
-        frames = packets.build_vendor_write_chunked(
-            payload, seq=self._seq, cursor=self._cursor, cmd=cmd
-        )
-        self._seq = (self._seq + len(frames)) & 0xFF
-        log.debug("send_write_chunked: %d frames, %d B body, cursor=%#08x",
-                  len(frames), len(body), self._cursor)
         echo = b""
         # One lock for the whole dump: the frames belong to one message and a
         # concurrent event poll could read them as its own responses.
         with self.transport.lock:
-            for i, frame in enumerate(frames):
-                log.debug("  OUT[%d] %s", i, _frame_desc(frame))
+            frames = packets.build_vendor_write_chunked(
+                payload, seq=self._seq, cursor=self._cursor, cmd=cmd
+            )
+            self._seq = (self._seq + len(frames)) & 0xFF
+            target = self._sent
+            self._sent += 8 + len(body)
+            for frame in frames:
                 self.transport.write(frame)
-                while True:
+                # The last frame is padded; the pedal does not count the padding.
+                target = min(target + len(frame) - 16, self._sent)
+                deadline = time.monotonic() + self.WRITE_CHUNK_ACK_MS / 1000
+                acked = False
+                while not acked:
+                    left = int((deadline - time.monotonic()) * 1000)
                     try:
-                        resp = self.transport.read(self.WRITE_CHUNK_DRAIN_MS)
+                        if left <= 0:
+                            raise TransportError("timeout")
+                        resp, framed = self._read_write_frame(left)
                     except TransportError:
-                        break
-                    log.debug("  IN      %s", _frame_desc(resp))
-                    if len(resp) > 24 and resp[16:20] in packets.WRITE_FRAMED_SUBHEADERS:
-                        echo = resp
-        self._cursor += 8 + len(body)
-        log.debug("send_write_chunked: fin, echo len=%d", len(echo))
+                        log.warning("large write: fragment not confirmed")
+                        return b""
+                    if framed:
+                        reply = packets.decode_open_body(resp)
+                        if isinstance(reply, dict) and reply.get(102) == payload[102]:
+                            echo = resp
+                    acked = (
+                        resp[4:8] == packets.WRITE_REPLY_CHANNEL
+                        and resp[11] == 0x08
+                        and int.from_bytes(resp[12:16], "little") >= target
+                    )
         return echo
 
     def request(self, pkt: bytes) -> bytes:
@@ -346,14 +357,20 @@ class EventSession:
     device pushes nothing to the IN endpoint (a bare read times out).
     """
 
-    #: Poll response read timeout (device responds quickly).
-    POLL_TIMEOUT_MS = 200
+    #: Read timeout of one poll. Short because the poll holds the transport
+    #: lock: the pedal can take 200 ms to answer, and a write (from the UI
+    #: thread) had to wait for it. A late answer is read by a later poll.
+    POLL_TIMEOUT_MS = 10
+
+    #: Minimum time between keepalives.
+    KEEPALIVE_S = 0.2
 
     def __init__(self, transport: UsbTransport) -> None:
         self.transport = transport
         self._seq = 0x00
         self._cursor = packets.EVENT_REST_CURSOR
         self._open = False
+        self._next_keepalive = 0.0
 
     @property
     def cursor(self) -> int:
@@ -375,6 +392,7 @@ class EventSession:
             try:
                 with self.transport.lock:
                     self.transport.drain()
+                    self.transport.events.clear()  # from an earlier session
                     for pkt in (packets.EVENT_HANDSHAKE, packets.EVENT_OPEN,
                                 packets.EVENT_CHUNK):
                         self.transport.request(pkt)
@@ -402,29 +420,37 @@ class EventSession:
     def poll(self) -> list[bytes]:
         """Poll the event channel and drain the burst of pending events.
 
-        Sends a cmd=0x10 keepalive and reads the response; while data frames
-        arrive (cmd=0x04 from channel 0x03F0) it accumulates them, advances
-        the cursor, and ACKs (cmd=0x08), reading the next response — so a
-        knob turn that queues multiple events is fully drained without loss.
+        Sends a cmd=0x10 keepalive when one is due and reads for a moment;
+        while data frames arrive (cmd=0x04 from channel 0x03F0) it accumulates
+        them, advances the cursor, and ACKs (cmd=0x08), reading the next one —
+        so a knob turn that queues multiple events is fully drained without
+        loss. Includes the events that other operations read meanwhile.
         Returns the list of raw frames (empty if only a keepalive was
         received). The caller coordinates exclusive access to the endpoint
         (transport lock).
         """
         if not self._open:
             return []
-        poll = packets.build_event_poll(self._advance_seq(), self._cursor)
-        self.transport.write(poll)
+        now = time.monotonic()
+        if now >= self._next_keepalive:
+            self._next_keepalive = now + self.KEEPALIVE_S
+            self.transport.write(
+                packets.build_event_poll(self._advance_seq(), self._cursor)
+            )
         frames: list[bytes] = []
+        events = self.transport.events
         while True:
+            while events:
+                frame = events.popleft()
+                frames.append(frame)
+                self._cursor += packets.event_cursor_advance(frame)
+                self.transport.write(
+                    packets.build_event_ack(self._advance_seq(), self._cursor)
+                )
             try:
-                resp = self.transport.read(self.POLL_TIMEOUT_MS)
+                self.transport.read(self.POLL_TIMEOUT_MS)  # events go to `events`
             except TransportError:
-                break  # no response: end of burst
-            # Only data frames from the event channel (src=0x03F0, cmd=0x04).
-            if len(resp) < 12 or resp[4:6] != b"\xf0\x03" or resp[11] != 0x04:
-                break  # keepalive or something else: no (more) events
-            frames.append(resp)
-            self._cursor += packets.event_cursor_advance(resp)
-            ack = packets.build_event_ack(self._advance_seq(), self._cursor)
-            self.transport.write(ack)  # we read its response in the next iteration
+                break  # nothing (more) for now
+            if not events:
+                break  # keepalive or another channel
         return frames
