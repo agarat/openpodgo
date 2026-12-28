@@ -897,6 +897,10 @@ class PresetEditor:
                 "catalog (run tools/harvest_catalog.py)"
             )
         values = payload[l6helix.BLK_PARAMS][l6helix.PARAMS_VALUES]
+        n_snap = payload[l6helix.BLK_PARAMS][l6helix.PARAMS_SNAPSHOTTABLE]
+        if len(values) > len(md.params) >= n_snap:
+            # Unnamed non-snapshottable tail (fw 2.50 IR block: 6th value), not in .pgp.
+            values = values[: len(md.params)]
         if len(values) != len(md.params):
             raise UnknownModelError(
                 f"{md.name}: {len(values)} values vs {len(md.params)} "

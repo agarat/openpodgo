@@ -26,6 +26,9 @@ PARAM_ATTRS = ("@trails", "@mic")
 #: the bypass, @bypassvolume (amps) lives only in the editor/.pgp (see editor.py),
 #: and @input/@output are keys 5/6 of the input/output payload.
 NON_VALUE_ATTRS = ("@enabled", "@bypassvolume", "@input", "@output")
+#: In PodGo.sym but not in the blob: fw 2.50 stores 7 values for the HX cabs and
+#: drops the block if a chain write sends IrData as an 8th.
+RESOURCE_ONLY_PARAMS = ("IrData",)
 
 VALUE_TYPE_BOOL = 2
 
@@ -116,10 +119,11 @@ def load_resources(res_dir: Path) -> dict[str, ResModel]:
         if symbol not in sym:
             continue  # templates without on-wire presence
         wire_id, sym_params = sym[symbol]
+        sym_params = tuple(p for p in sym_params if p not in RESOURCE_ONLY_PARAMS)
         params = {
             p["symbolicID"]: _res_param(p)
             for p in entry.get("params") or []
-            if p["symbolicID"] not in NON_VALUE_ATTRS
+            if p["symbolicID"] not in NON_VALUE_ATTRS + RESOURCE_ONLY_PARAMS
         }
         extras = tuple(
             attr for attr in PARAM_ATTRS if attr in params
