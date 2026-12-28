@@ -125,12 +125,12 @@ OUT cmd=0x04  src=0x1001→0x03ef  subheader: 01 00 02 00
 ### set_model — change block model (`change-pedal-from-app.pcapng`, packet [35]) — #3
 ```
 OUT cmd=0x04  {102: tx_id, 100: 40,
-              101: {98: block_index, 100: {23: no_snapshot_bypass, 25: wire_id, 26: -1}}}
+              101: {98: block_index, 100: {23: False, 25: wire_id, 26: -1}}}
 IN  (event channel)  {105: 49, 106: {98: block_index, ...}}
 IN  (event channel)  {105: 31, 106: {98: block_index, 70: 4, 79: True}}  ← 79:True = applied
 ```
 - `98` = RAW index in DSP_CHAIN (input=0), same as `set_param` (`editor.block_index`).
-- `100` = model node, same form as blob's `BLK_MODEL`: `25`=wire_id, `23`=no_snapshot_bypass, `26`=-1.
+- `100` = model node, same form as blob's `BLK_MODEL`: `25`=wire_id, `23`=False (meaning unconfirmed, see [02-lab-notes.md](02-lab-notes.md)), `26`=-1.
 - In the capture: block 5 → wire_id 433 (`HD2_DistDeezOneVintageMono`). The pedal loads the model with its defaults and notifies them.
 - Implemented in `device.set_model` and wired in `EditorView.apply_model` (`_write_model_to_device`).
 - **Pending live validation:** confirm the pedal shows the new model and `save_preset` persists it; check whether params need to be re-read after the change (pedal defaults vs. catalog).

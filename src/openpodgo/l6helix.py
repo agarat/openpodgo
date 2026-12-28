@@ -173,8 +173,11 @@ LOOPER_MODEL_ID = 8
 BLK_CATEGORY = 9       # 1=FX, 8=delay, 9=fx loop, 15=cab, 17=amp, 23=static EQ
 BLK_ENABLED = 10
 BLK_PARAMS = 11        # {2: n_total, 3: n_snapshoteables, 4: [valores]}
-BLK_MODEL = 24         # {23: no_snapshot_bypass, 25: model id, 26: -1}
-MODEL_NO_SNAPSHOT_BYPASS = 23
+BLK_MODEL = 24         # {23: paired model active?, 25: model id, 26: -1}
+#: Always False in observed data. Not confirmed on the POD Go; on an HX Stomp it
+#: means "paired model (amp+cab) active", with the pair in key 26 (fretwire).
+#: Never write True: the pedal then dropped the block (seen live, with 26: -1).
+MODEL_PAIRED = 23
 MODEL_ID = 25
 MODEL_UNKNOWN_26 = 26  # always -1 in observed data
 PARAMS_TOTAL = 2
@@ -201,7 +204,6 @@ class Block:
     category: int
     enabled: bool
     params: list
-    no_snapshot_bypass: bool = False
 
 
 @dataclass
@@ -263,9 +265,6 @@ def parse_body(body: dict) -> Preset:
                     category=payload[BLK_CATEGORY],
                     enabled=bool(payload[BLK_ENABLED]),
                     params=list(payload[BLK_PARAMS][PARAMS_VALUES]),
-                    no_snapshot_bypass=bool(
-                        model.get(MODEL_NO_SNAPSHOT_BYPASS, False)
-                    ),
                 )
             )
         elif cls == CLASS_LOOPER:

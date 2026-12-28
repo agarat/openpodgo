@@ -1118,3 +1118,17 @@ def test_ir_table_and_stereo_survive_export():
     tone = editor.PresetEditor(l6helix.parse_blob(ed.to_blob())).to_pgp("x")["data"]["tone"]
     assert tone["irUuidTable"] == table
     assert tone["dsp0"][f"block{slot}"]["@stereo"] is True
+
+
+def test_import_never_marks_a_model_as_paired():
+    """Key 23 = True made the pedal drop the block."""
+    pgp = _editor().to_pgp("x")
+    for key, block in pgp["data"]["tone"]["dsp0"].items():
+        if key.startswith("block"):
+            block["@no_snapshot_bypass"] = True
+    ed = editor.PresetEditor.from_pgp(pgp)
+    models = [
+        e[l6helix.ENTRY_PAYLOAD][l6helix.BLK_MODEL] for e in ed._chain_entries()
+        if e[l6helix.ENTRY_CLASS] == l6helix.CLASS_BLOCK
+    ]
+    assert models and not any(m[l6helix.MODEL_PAIRED] for m in models)

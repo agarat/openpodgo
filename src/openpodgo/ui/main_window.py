@@ -791,10 +791,8 @@ class MainWindow(QMainWindow):
     def _on_bypass_state_from_device(self, raw_block, enabled) -> None:
         """Apply the ABSOLUTE bypass state the pedal reports (op 49).
 
-        Unlike the old toggle (op 39), it carries the explicit `enabled`, so:
-        (a) the wah is reflected even if it does not send OP_BYPASS (#6), and
-        (b) when the change originated in the app, the pedal echo carries the
-        SAME state and the `block.enabled == enabled` guard makes it a no-op (no
+        It covers the wah toe too (#6). It carries the explicit `enabled`, so
+        when the change originated in the app the pedal echo has the SAME state and the `block.enabled == enabled` guard makes it a no-op (no
         flicker, no undo noise).
         """
         ed = self.editor_view.editor

@@ -65,7 +65,6 @@ def test_parse_blob_chain_basspreset():
     assert [b.enabled for b in p.chain if b] == [
         True, False, False, False, False, True, True, False, False,
     ]
-    assert all(b.no_snapshot_bypass is False for b in p.chain if b)
     # categories by slot type: 17=amp, 15=cab, 23=static EQ, 9=fx loop
     assert p.chain[5].category == 17
     assert p.chain[6].category == 15

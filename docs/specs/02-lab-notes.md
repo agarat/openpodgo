@@ -103,7 +103,7 @@ offset table is a single msgpack map (the offsets point inside). Keys:
 | block `20.9` | — | model category: 1=FX, 8=delay, 9=fx loop, 15=cab, 17=amp, 23=static EQ |
 | block `20.10` | `@enabled` | |
 | block `20.11` | params | `{2: n_total, 3: n_snapshoteables, 4: [values]}` in **model definition order** (not alphabetical as in JSON); includes extras like `@trails`/`@mic` at the end |
-| block `20.24.23` | `@no_snapshot_bypass` | (26: -1, TBD) |
+| block `20.24.23` | ~~`@no_snapshot_bypass`~~ unconfirmed | Always False in observed data, so the match was never proved. On an HX Stomp it is "paired model (amp+cab) active", with the pair in 26 ([fretwire](https://github.com/john-baxter-dev/fretwire)). Forcing it to True with 26: -1 made the pedal drop the block. |
 | input `20.5` / output `20.6` | `@input` / `@output` | params: input `[noiseGate, threshold, decay]`, output `[pan, gain]` |
 | `1` | `tone.dsp1` | null in POD Go (single DSP) |
 | `3` | `tone.footswitch` | `{8: [groups per switch]}`; entry `{11: {5: name+'\0', 6: ledcolor, 7: state, 8: block_idx_1based}}` |

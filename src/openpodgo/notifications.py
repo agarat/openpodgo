@@ -41,7 +41,7 @@ OP_PRESET_LOADED = 8      # {107: setlist, 108: slot}
 OP_PRESET_NAME = 6        # {107: setlist, 108: slot, 109: name}
 OP_GLOBAL = 22            # a global setting: {118: id, 119: value}
 OP_SET_PARAM = 30         # {98: block, 28: param, 26: 0, 29: True, 119: value}
-OP_BYPASS = 39            # {98: block, 28: param}  (toggle, sin valor)
+OP_BLOCK_SELECTED = 39    # {98: block, 26: 0}  (cursor on the pedal; not used)
 OP_BLOCK_STATE = 49       # {98: block, 59: enabled}  (ABSOLUTE block state)
 OP_SNAPSHOT_A = 42        # {92: idx}
 OP_SNAPSHOT_B = 46        # {92: idx}  (segunda variante observada)
@@ -132,11 +132,6 @@ def parse_notification(raw: bytes) -> dict | None:
             "extra": inner.get(29) is False,
             "value": inner.get(119),
         }}
-    if opcode == OP_BYPASS:
-        return {"type": "bypass", "data": {
-            "block": inner.get(98),
-            "param": _param_index(inner),
-        }}
     if opcode == OP_BLOCK_STATE and (75 in inner or 76 in inner):
         # op 49 OVERLOADED: with {75: from_slot, 76: to_slot} it is a
         # reorder done ON the pedal (it does not send op 21, that is only
@@ -148,9 +143,8 @@ def parse_notification(raw: bytes) -> dict | None:
         }}
     if opcode == OP_BLOCK_STATE and 59 in inner:
         # ABSOLUTE block state (key 59 = enabled). The pedal emits this when
-        # toggling bypass from the hardware and, crucially, when stepping on
-        # the wah toe (which does NOT send OP_BYPASS). This is the authoritative
-        # source for enabled: it carries the explicit value, so no "toggle" is
+        # toggling bypass from the hardware, the wah toe included. This is the
+        # authoritative source for enabled: it carries the explicit value, so no "toggle" is
         # needed and there is no bounce when the change originated in the app
         # (#6 + bypass flicker).
         return {"type": "bypass_state", "data": {

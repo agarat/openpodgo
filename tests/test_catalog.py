@@ -227,9 +227,6 @@ def test_blob_cruza_con_pgp(bin_name, pgp_name):
         assert md is not None, f"model {block.model_id} not in catalog"
         assert md.name == jb["@model"], f"slot {pos}"
         assert block.enabled == jb["@enabled"], md.name
-        assert block.no_snapshot_bypass == jb.get(
-            "@no_snapshot_bypass", False
-        ), md.name
         named = catalog.named_params(block.model_id, block.params)
         assert named is not None, (
             f"{md.name}: {len(block.params)} values vs {len(md.params)} names"
