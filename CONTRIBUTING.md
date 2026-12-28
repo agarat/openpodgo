@@ -33,6 +33,8 @@ USB vendor interface.
 
 - Keep changes focused; add or update tests where it makes sense.
 - Make sure `python -m pytest` passes before opening the PR.
+- The Linux checks must pass. The macOS one is informative: it does not block a
+  merge or a release.
 - For protocol/RE findings, update the relevant notes in `docs/`.
 
 ## Where help is most valuable
